@@ -12,6 +12,7 @@ html[data-theme=cinema-light]{--bg:#f4f4f6;--panel:#fff;--panel2:#ececf1;--line:
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 header{padding:16px 20px;border-bottom:1px solid var(--line)}
+#back-link{display:inline-block;margin-bottom:6px;color:var(--muted);text-decoration:none;font-size:13px}#back-link:hover{color:var(--accent)}
 header h1{margin:0;font-size:18px}header p{margin:2px 0 0;color:var(--muted)}
 main{display:grid;grid-template-columns:minmax(280px,380px) 1fr;gap:16px;padding:16px 20px;align-items:start}
 @media(max-width:800px){main{grid-template-columns:1fr}}
@@ -44,7 +45,7 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 </style>
 </head>
 <body>
-<header><h1>Missing Media</h1><p>Pick the thumbnail frame for each episode.</p></header>
+<header><a id="back-link" href="/admin/plugins" target="_top" hidden>← Back to Silo</a><h1>Missing Media</h1><p>Pick the thumbnail frame for each episode.</p></header>
 <main>
 <section class="panel">
   <div class="row">
@@ -73,22 +74,28 @@ const csrf = document.documentElement.dataset.csrfToken || "";
 // Works behind Silo's plugin proxy prefix: derive the base from the page URL.
 const base = location.pathname.slice(0, location.pathname.lastIndexOf("/missing-media")) + "/missing-media";
 const $ = id => document.getElementById(id);
+if (window.self === window.top) $("back-link").hidden = false;
 let episodes = [], current = null, token = 0, listToken = 0;
 
 async function api(path, opts) {
   const res = await fetch(base + path, opts);
   let data = null;
   try { data = await res.json(); } catch (_) {}
-  if (!res.ok) throw new Error((data && data.error) || "Request failed (" + res.status + ")");
+  if (!res.ok) {
+    let msg = data && data.error;
+    if (!msg && res.status === 502) msg = "Silo's plugin proxy returned 502 (the request took too long or the plugin is restarting). Try again.";
+    throw new Error(msg || "Request failed (" + res.status + ")");
+  }
   return data;
 }
 const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...body, csrf_token: csrf})});
 function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || ""; s.className = cls || ""; }
 
-async function loadList() {
+async function loadList(force) {
   const my = ++listToken;
   $("count").textContent = "Loading…";
   const params = new URLSearchParams({q: $("q").value.trim(), missing_only: $("missing").checked ? "true" : "false"});
+  if (force) params.set("refresh", "1");
   try {
     const d = await api("/api/episodes?" + params);
     if (my !== listToken) return;
@@ -138,7 +145,7 @@ async function roll() {
       const lab = document.createElement("span"); lab.textContent = f.label;
       btn.append(img, lab); btn.onclick = () => save(ep, f, btn); $("grid").append(btn);
     }
-    setStatus("Click a frame to save it as the thumbnail.", "muted");
+    setStatus(d.partial ? "Slow storage: showing " + d.frames.length + " frames that finished in time. Click New random set for more." : "Click a frame to save it as the thumbnail.", d.partial ? "err" : "muted");
   } catch (e) { if (my === token) setStatus(e.message, "err"); }
   finally { if (my === token) $("reroll").disabled = false; }
 }
@@ -155,12 +162,12 @@ async function save(ep, f, btn) {
   finally { document.querySelectorAll(".frame").forEach(x => x.disabled = false); }
 }
 let timer;
-$("q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(loadList, 250); });
-$("missing").addEventListener("change", loadList);
-$("refresh").addEventListener("click", loadList);
+$("q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => loadList(false), 250); });
+$("missing").addEventListener("change", () => loadList(false));
+$("refresh").addEventListener("click", () => loadList(true));
 $("reroll").addEventListener("click", roll);
 $("gridsel").addEventListener("change", roll);
-loadList();
+loadList(false);
 </script>
 </body>
 </html>

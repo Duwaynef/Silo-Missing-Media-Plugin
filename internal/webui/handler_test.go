@@ -306,3 +306,79 @@ func TestFormatLabel(t *testing.T) {
 		}
 	}
 }
+
+func listTotal(t *testing.T, f *fixture, q map[string]any) episodesResponse {
+	t.Helper()
+	r := f.get(t, EpisodesPath, q)
+	var out episodesResponse
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &out) != nil {
+		t.Fatalf("list: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	return out
+}
+
+func TestEpisodeCache(t *testing.T) {
+	f := newFixture(t)
+	first := listTotal(t, f, nil)
+	if first.Cached || first.Total != 3 {
+		t.Fatalf("first: %+v", first)
+	}
+	extra := f.ep("Molly S01E03.mkv")
+	if err := os.WriteFile(extra, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Hit: new file is not visible yet; filters still work on cached data.
+	if hit := listTotal(t, f, nil); !hit.Cached || hit.Total != 3 {
+		t.Errorf("expected cache hit, got %+v", hit)
+	}
+	if hit := listTotal(t, f, map[string]any{"q": "other"}); !hit.Cached || hit.Total != 1 {
+		t.Errorf("filter on cache: %+v", hit)
+	}
+	// refresh=1 bypasses the cache and refills it.
+	if ref := listTotal(t, f, map[string]any{"refresh": "1"}); ref.Cached || ref.Total != 4 {
+		t.Errorf("refresh: %+v", ref)
+	}
+	if hit := listTotal(t, f, nil); !hit.Cached || hit.Total != 4 {
+		t.Errorf("after refresh: %+v", hit)
+	}
+	// Save invalidates: the new thumb shows up without refresh.
+	if r := f.post(t, SavePath, map[string]any{"video_path": extra, "timestamp": 3}); r.GetStatusCode() != 200 {
+		t.Fatalf("save: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	after := listTotal(t, f, nil)
+	if after.Cached || after.Missing != 2 {
+		t.Errorf("after save: %+v", after)
+	}
+	// Changing media_paths misses the cache; negative TTL disables it.
+	f.h.CacheTTL = -1
+	if r := listTotal(t, f, nil); r.Cached {
+		t.Error("cache should be disabled")
+	}
+}
+
+func TestPreviewPartialOnSoftDeadline(t *testing.T) {
+	f := newFixture(t)
+	probe := filepath.Join(f.root, "bin", "ffprobe")
+	slow := writeExe(t, filepath.Join(f.root, "bin"), "ffmpeg-slow", `ss=""; prev=""; for a; do [ "$prev" = "-ss" ] && ss="$a"; prev="$a"; out="$a"; done
+case "$ss" in [5-9]*) exec sleep 20;; esac
+printf 'JPEG' > "$out"`)
+	f.h.Tools = func(thumb.Config) (thumb.Tools, error) { return thumb.Tools{FFmpeg: slow, FFprobe: probe}, nil }
+	f.h.PreviewBudget = 1500 * 1e6 // 1.5s
+	r := f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
+	if r.GetStatusCode() != 200 {
+		t.Fatalf("%d %s", r.GetStatusCode(), r.GetBody())
+	}
+	var out previewResponse
+	_ = json.Unmarshal(r.GetBody(), &out)
+	if !out.Partial || len(out.Frames) == 0 || len(out.Frames) >= 9 {
+		t.Errorf("partial=%v frames=%d", out.Partial, len(out.Frames))
+	}
+	// Nothing finishing in time is a 504 with a clear message.
+	never := writeExe(t, filepath.Join(f.root, "bin"), "ffmpeg-never", `exec sleep 20`)
+	f.h.Tools = func(thumb.Config) (thumb.Tools, error) { return thumb.Tools{FFmpeg: never, FFprobe: probe}, nil }
+	f.h.PreviewBudget = 500 * 1e6
+	r = f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
+	if r.GetStatusCode() != http.StatusGatewayTimeout || !strings.Contains(string(r.GetBody()), "error") {
+		t.Errorf("got %d %s", r.GetStatusCode(), r.GetBody())
+	}
+}

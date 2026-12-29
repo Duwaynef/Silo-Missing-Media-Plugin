@@ -37,7 +37,25 @@ In Silo go to **Admin → Integrations → Plugins → Repositories** and add th
 https://raw.githubusercontent.com/Duwaynef/Silo-Missing-Media-Plugin/main/index.json
 ```
 
+Prefer the always-latest release asset? This URL works too:
+
+```
+https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/latest/download/index.json
+```
+
 The plugin then appears in the plugin list and can be installed from there. `index.json` is updated automatically on every release.
+
+## Missing Media picker (admin UI)
+
+After installing, open **Missing Media** in Silo's admin navigation. Search episodes, optionally tick **Missing thumbs only**, click an episode and pick a **3×3 / 4×4 / 5×5** grid of random frames. Click any frame to save it as `<episode>-thumb.jpg` (this also overrides an existing thumbnail). **New random set** re-rolls the frames and **Refresh** rescans your folders (the list is cached for 2 minutes). On slow disks a large grid may return only the frames that finished in time; click **New random set** for more.
+
+## Logs
+
+Plugin logs go to Silo's container log: `docker logs Silo`, or on Unraid **Docker → Silo → Logs**.
+
+## Provider priority
+
+Generated thumbnails are a fallback. If you want official images to win automatically, set **Provider Priority** so **TVDB / TMDB** sit above **Local metadata**.
 
 ## Installation (manual)
 

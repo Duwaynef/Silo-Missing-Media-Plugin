@@ -3,7 +3,6 @@ package thumb
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -98,28 +97,11 @@ func (s *Scanner) Run(ctx context.Context) (Stats, error) {
 			st.MissingRoots++
 			continue
 		}
-		err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-			if cerr := ctx.Err(); cerr != nil {
-				return cerr
-			}
-			if walkErr != nil {
-				log.Warn("cannot read path", "path", path, "error", walkErr)
-				if d != nil && d.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				if path != root && IsIgnoredDir(d.Name()) {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if strings.HasPrefix(d.Name(), ".") || !d.Type().IsRegular() || !IsVideo(path) {
-				return nil
-			}
+		err = walkVideos(ctx, root, func(path string, werr error) {
+			log.Warn("cannot read path", "path", path, "error", werr)
+		}, func(path, sidecar string) error {
 			st.Scanned++
-			if !s.Config.OverwriteExisting && HasSidecar(path) {
+			if !s.Config.OverwriteExisting && sidecar != "" {
 				st.Skipped++
 				log.Debug("sidecar exists, skipping", "video", path)
 				return nil

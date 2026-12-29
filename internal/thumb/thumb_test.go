@@ -405,3 +405,37 @@ func TestParseEntries(t *testing.T) {
 		t.Errorf("range clamp %d %d", c.MinPercent, c.MaxPercent)
 	}
 }
+
+func TestListEpisodesSidecarsFromDirListing(t *testing.T) {
+	dir := t.TempDir()
+	touch := func(name string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"a.mkv", "a-thumb.jpg", "b.mkv", "b.png", "c.mkv", "d.mkv", "D-thumb.jpg", ".hidden.mkv"} {
+		touch(n)
+	}
+	if err := os.Symlink(filepath.Join(dir, "a.mkv"), filepath.Join(dir, "c.jpg")); err != nil { // symlink to a regular file counts
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.MediaPaths = []string{dir}
+	eps, _, err := ListEpisodes(context.Background(), cfg, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range eps {
+		got[e.Filename] = filepath.Base(e.ThumbPath)
+	}
+	want := map[string]string{"a.mkv": "a-thumb.jpg", "b.mkv": "b.png", "c.mkv": "c.jpg", "d.mkv": "."}
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: sidecar %q, want %q (case-sensitive like FindSidecar)", k, got[k], v)
+		}
+	}
+}

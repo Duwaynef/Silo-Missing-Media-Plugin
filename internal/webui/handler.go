@@ -40,8 +40,11 @@ const (
 
 const (
 	maxEpisodes      = 5000
-	previewWorkers   = 4
-	previewFrameTime = 60 * time.Second
+	previewWorkers   = 6
+	previewFrameTime = 30 * time.Second
+	defaultBudget    = 8 * time.Second
+	defaultCacheTTL  = 2 * time.Minute
+	deadlineMargin   = 2 * time.Second
 	maxBody          = 64 << 10
 )
 
@@ -54,8 +57,60 @@ type Handler struct {
 	// Rand returns a float in [0,1); defaults to math/rand/v2.
 	Rand func() float64
 
+	// PreviewBudget bounds how long a preview batch may run before it returns
+	// the frames finished so far (default 8s; shortened to stay 2s inside the
+	// request deadline when there is one).
+	PreviewBudget time.Duration
+	// CacheTTL is how long the episode list is cached (default 2 minutes;
+	// negative disables caching).
+	CacheTTL time.Duration
+
 	mu   sync.Mutex
 	csrf map[int]string
+
+	cacheMu   sync.Mutex
+	cacheKey  string
+	cacheAt   time.Time
+	cacheEps  []thumb.Episode
+	cacheTrnc bool
+}
+
+func (h *Handler) cacheTTL() time.Duration {
+	if h.CacheTTL == 0 {
+		return defaultCacheTTL
+	}
+	return h.CacheTTL
+}
+
+func (h *Handler) invalidateCache() {
+	h.cacheMu.Lock()
+	h.cacheEps, h.cacheKey = nil, ""
+	h.cacheMu.Unlock()
+}
+
+func (h *Handler) listEpisodes(ctx context.Context, cfg thumb.Config, refresh bool) ([]thumb.Episode, bool, bool, error) {
+	key := strings.Join(cfg.MediaPaths, "\n")
+	ttl := h.cacheTTL()
+	h.cacheMu.Lock()
+	if !refresh && ttl > 0 && h.cacheEps != nil && h.cacheKey == key && time.Since(h.cacheAt) < ttl {
+		eps, trunc := h.cacheEps, h.cacheTrnc
+		h.cacheMu.Unlock()
+		return eps, trunc, true, nil
+	}
+	h.cacheMu.Unlock()
+	eps, trunc, err := thumb.ListEpisodes(ctx, cfg, maxEpisodes)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if eps == nil {
+		eps = []thumb.Episode{}
+	}
+	if ttl > 0 {
+		h.cacheMu.Lock()
+		h.cacheKey, h.cacheAt, h.cacheEps, h.cacheTrnc = key, time.Now(), eps, trunc
+		h.cacheMu.Unlock()
+	}
+	return eps, trunc, false, nil
 }
 
 type apiError struct {
@@ -159,8 +214,11 @@ func queryValue(req *pluginv1.HandleHTTPRequest, key string) string {
 	if l := v.GetListValue(); l != nil && len(l.GetValues()) > 0 {
 		v = l.GetValues()[0]
 	}
-	if _, isBool := v.GetKind().(*structpb.Value_BoolValue); isBool {
+	switch v.GetKind().(type) {
+	case *structpb.Value_BoolValue:
 		return strconv.FormatBool(v.GetBoolValue())
+	case *structpb.Value_NumberValue:
+		return strconv.FormatFloat(v.GetNumberValue(), 'f', -1, 64)
 	}
 	return v.GetStringValue()
 }
@@ -171,6 +229,7 @@ type episodesResponse struct {
 	Missing    int             `json:"missing"`
 	Truncated  bool            `json:"truncated"`
 	Configured bool            `json:"configured"`
+	Cached     bool            `json:"cached"`
 }
 
 func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
@@ -178,7 +237,8 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 	if len(cfg.MediaPaths) == 0 {
 		return jsonResp(http.StatusOK, episodesResponse{Episodes: []thumb.Episode{}, Configured: false})
 	}
-	all, truncated, err := thumb.ListEpisodes(ctx, cfg, maxEpisodes)
+	refresh := queryValue(req, "refresh")
+	all, truncated, cached, err := h.listEpisodes(ctx, cfg, refresh == "1" || strings.EqualFold(refresh, "true"))
 	if err != nil {
 		return jsonResp(http.StatusInternalServerError, apiError{"scan failed: " + err.Error()})
 	}
@@ -197,7 +257,7 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 		}
 		out = append(out, ep)
 	}
-	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Truncated: truncated, Configured: true})
+	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Truncated: truncated, Configured: true, Cached: cached})
 }
 
 // ResolveVideo validates that videoPath, after Clean and EvalSymlinks, is a
@@ -264,6 +324,7 @@ type previewResponse struct {
 	VideoPath string         `json:"video_path"`
 	Duration  float64        `json:"duration"`
 	Frames    []previewFrame `json:"frames"`
+	Partial   bool           `json:"partial,omitempty"`
 }
 
 func decode(body []byte, v any) error {
@@ -328,7 +389,18 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 		frames[i].Label = FormatLabel(ts)
 	}
 
-	gctx, cancel := context.WithCancel(ctx)
+	budget := h.PreviewBudget
+	if budget <= 0 {
+		budget = defaultBudget
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		if left := time.Until(dl) - deadlineMargin; left < budget {
+			budget = max(left, 500*time.Millisecond)
+		}
+	}
+	bctx, bcancel := context.WithTimeout(ctx, budget)
+	defer bcancel()
+	gctx, cancel := context.WithCancel(bctx)
 	defer cancel()
 	sem := make(chan struct{}, previewWorkers)
 	var wg sync.WaitGroup
@@ -348,20 +420,31 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 			defer fcancel()
 			img, err := gen.PreviewFrame(fctx, video, frames[i].Timestamp)
 			if err != nil {
-				errOnce.Do(func() { firstErr = err; cancel() })
+				if gctx.Err() == nil { // a real failure, not the soft deadline
+					errOnce.Do(func() { firstErr = err; cancel() })
+				}
 				return
 			}
 			frames[i].ImageDataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img)
 		}()
 	}
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
+	if ctx.Err() != nil {
 		return jsonResp(http.StatusRequestTimeout, apiError{"request cancelled"})
 	}
 	if firstErr != nil {
 		return jsonResp(http.StatusBadGateway, apiError{"preview failed: " + firstErr.Error()})
 	}
-	return jsonResp(http.StatusOK, previewResponse{VideoPath: filepath.Clean(req.VideoPath), Duration: duration, Frames: frames})
+	done := frames[:0:0]
+	for _, f := range frames {
+		if f.ImageDataURL != "" {
+			done = append(done, f)
+		}
+	}
+	if len(done) == 0 {
+		return jsonResp(http.StatusGatewayTimeout, apiError{"no preview frame finished in time; the storage may be spinning up or slow, try again"})
+	}
+	return jsonResp(http.StatusOK, previewResponse{VideoPath: filepath.Clean(req.VideoPath), Duration: duration, Frames: done, Partial: len(done) < len(frames)})
 }
 
 // FormatLabel renders seconds as MM:SS (or H:MM:SS past an hour).
@@ -408,6 +491,7 @@ func (h *Handler) save(ctx context.Context, body []byte) *pluginv1.HandleHTTPRes
 	if err := gen.ExtractFrame(ctx, video, dest, *req.Timestamp); err != nil {
 		return jsonResp(http.StatusInternalServerError, apiError{"could not save thumbnail: " + err.Error()})
 	}
+	h.invalidateCache()
 	return jsonResp(http.StatusOK, saveResponse{OK: true, ThumbPath: dest, Timestamp: *req.Timestamp})
 }
 

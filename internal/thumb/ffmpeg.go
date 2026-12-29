@@ -174,24 +174,38 @@ func (g *FFmpegGenerator) ExtractFrame(ctx context.Context, video, dest string, 
 	return g.extract(ctx, video, dest, ts)
 }
 
-// PreviewFrame returns a compact JPEG (360px wide) of the frame at ts seconds.
+// PreviewFrame returns a compact JPEG (320px wide) of the frame at ts seconds.
+// It uses fast input seeking and a temp file in the system temp directory
+// (never next to the media, which may be read-only).
 func (g *FFmpegGenerator) PreviewFrame(ctx context.Context, video string, ts float64) ([]byte, error) {
+	tmp, err := os.CreateTemp("", "silo-preview-*.jpg")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+
 	cmd := exec.CommandContext(ctx, g.Tools.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
 		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video,
-		"-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", "-f", "mjpeg", "pipe:1")
-	var out, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	cmd.WaitDelay = 5 * time.Second
+		"-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-f", "image2", "-y", tmpPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	if out.Len() == 0 {
+	data, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
 		return nil, errors.New("ffmpeg produced an empty image")
 	}
-	return out.Bytes(), nil
+	return data, nil
 }
 
 func (g *FFmpegGenerator) extract(ctx context.Context, video, dest string, ts float64) error {
