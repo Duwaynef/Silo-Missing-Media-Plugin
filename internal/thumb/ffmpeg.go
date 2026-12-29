@@ -1,0 +1,200 @@
+// Package thumb finds TV episodes without a local thumbnail and fills them
+// with a random mid-episode frame extracted by ffmpeg.
+package thumb
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// FallbackOffsetSeconds is used when the duration is unknown or too short.
+const FallbackOffsetSeconds = 10.0
+
+// Candidate install locations, in priority order (after explicit overrides).
+var (
+	ffmpegCandidates = []string{
+		"/opt/silo-ffmpeg/bin/ffmpeg",
+		"/usr/lib/jellyfin-ffmpeg/bin/ffmpeg",
+		"/usr/lib/jellyfin-ffmpeg/ffmpeg",
+	}
+	ffprobeCandidates = []string{
+		"/opt/silo-ffmpeg/bin/ffprobe",
+		"/usr/lib/jellyfin-ffmpeg/bin/ffprobe",
+		"/usr/lib/jellyfin-ffmpeg/ffprobe",
+	}
+	lookPath = exec.LookPath
+)
+
+// Tools holds the resolved ffmpeg and ffprobe executables.
+type Tools struct {
+	FFmpeg  string
+	FFprobe string
+}
+
+// ResolveTools finds ffmpeg and ffprobe: explicit override, Silo's bundled
+// paths, jellyfin-ffmpeg paths, then PATH.
+func ResolveTools(ffmpegOverride, ffprobeOverride string) (Tools, error) {
+	ffmpeg, err := resolveBinary("ffmpeg", ffmpegOverride, ffmpegCandidates)
+	if err != nil {
+		return Tools{}, err
+	}
+	ffprobe, err := resolveBinary("ffprobe", ffprobeOverride, ffprobeCandidates)
+	if err != nil {
+		return Tools{}, err
+	}
+	return Tools{FFmpeg: ffmpeg, FFprobe: ffprobe}, nil
+}
+
+func resolveBinary(name, override string, candidates []string) (string, error) {
+	if override = strings.TrimSpace(override); override != "" {
+		if !isExecutableFile(override) {
+			return "", fmt.Errorf("configured %s_path %q is not an executable file", name, override)
+		}
+		return override, nil
+	}
+	for _, candidate := range candidates {
+		if isExecutableFile(candidate) {
+			return candidate, nil
+		}
+	}
+	if found, err := lookPath(name); err == nil {
+		return found, nil
+	}
+	return "", fmt.Errorf("%s not found: set %s_path in the plugin settings, or install it at %s or on PATH",
+		name, name, strings.Join(candidates, ", "))
+}
+
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
+}
+
+// Generator creates a thumbnail image for a video at dest.
+type Generator interface {
+	Generate(ctx context.Context, video, dest string) error
+}
+
+// FFmpegGenerator extracts frames using ffprobe and ffmpeg.
+type FFmpegGenerator struct {
+	Tools      Tools
+	MinPercent int
+	MaxPercent int
+	// Rand returns a float in [0,1). Defaults to math/rand/v2.
+	Rand func() float64
+}
+
+// Duration returns the video duration in seconds via ffprobe.
+func (g *FFmpegGenerator) Duration(ctx context.Context, video string) (float64, error) {
+	cmd := exec.CommandContext(ctx, g.Tools.FFprobe, "-v", "error", "-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1", video)
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, fmt.Errorf("ffprobe: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return parseDuration(out.String())
+}
+
+func parseDuration(s string) (float64, error) {
+	s = strings.TrimSpace(s)
+	d, err := strconv.ParseFloat(s, 64)
+	if err != nil || d != d || d < 0 {
+		return 0, fmt.Errorf("unreadable duration %q", s)
+	}
+	return d, nil
+}
+
+// RandomTimestamp picks a point between minPercent% and maxPercent% of
+// duration. Unknown or very short durations fall back to a safe offset.
+func RandomTimestamp(duration float64, minPercent, maxPercent int, r float64) float64 {
+	if duration <= 0 || duration < 2*FallbackOffsetSeconds {
+		if duration > 0 {
+			return duration / 2
+		}
+		return FallbackOffsetSeconds
+	}
+	if minPercent < 1 {
+		minPercent = 1
+	}
+	if maxPercent > 99 {
+		maxPercent = 99
+	}
+	if maxPercent < minPercent {
+		maxPercent = minPercent
+	}
+	if r < 0 {
+		r = 0
+	}
+	if r >= 1 {
+		r = 0.999999
+	}
+	lo := duration * float64(minPercent) / 100
+	hi := duration * float64(maxPercent) / 100
+	return lo + (hi-lo)*r
+}
+
+// Generate extracts one frame to dest atomically (temp file + rename).
+func (g *FFmpegGenerator) Generate(ctx context.Context, video, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	duration, err := g.Duration(ctx, video)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		duration = 0 // fall back to a safe offset
+	}
+	rnd := g.Rand
+	if rnd == nil {
+		rnd = rand.Float64
+	}
+	ts := RandomTimestamp(duration, g.MinPercent, g.MaxPercent, rnd())
+	return g.extract(ctx, video, dest, ts)
+}
+
+func (g *FFmpegGenerator) extract(ctx context.Context, video, dest string, ts float64) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".thumb-*"+filepath.Ext(dest))
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath) // no-op after a successful rename
+
+	cmd := exec.CommandContext(ctx, g.Tools.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video,
+		"-frames:v", "1", "-q:v", "2", "-y", tmpPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	info, err := os.Stat(tmpPath)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return errors.New("ffmpeg produced an empty image")
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dest)
+}

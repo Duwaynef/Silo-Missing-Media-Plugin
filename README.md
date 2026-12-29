@@ -1,0 +1,70 @@
+# Silo Missing Media
+
+A [Silo](https://github.com/Silo-Server/silo-server) scheduled-task plugin that fills **missing TV episode thumbnails**. For every episode video without a local thumbnail, it extracts a random frame from the middle of the episode with `ffmpeg` and saves it beside the video as `<episode basename>-thumb.jpg`. Silo reads that file natively when Local metadata / artwork is enabled.
+
+- Plugin ID: `community.silo-missing-media`
+- Task: `fill-missing-episode-thumbs` (`scheduled_task.v1`, default: daily at 04:00)
+- Platforms: `linux/amd64`, `linux/arm64`
+
+## How it works
+
+1. Walks each configured media path (missing roots are skipped with a warning).
+2. Skips hidden files/folders and `extras`, `featurettes`, `trailers`, `sample`, `.trickplay`, `@eaDir`, etc.
+3. Considers `.mkv .mp4 .m4v .avi .mov .ts .webm .wmv`.
+4. Skips an episode if `<base>-thumb.{jpg,jpeg,png,webp,tbn,gif}` or `<base>.{jpg,jpeg,png,webp,tbn,gif}` already exists (unless *Overwrite existing* is on).
+5. Reads the duration with `ffprobe`, picks a random time between `min_percent` and `max_percent`, extracts one frame to a temp file in the same folder and renames it into place, so partial files are never left behind. If the duration is unreadable it falls back to 10 s.
+6. Stops cleanly when Silo cancels the task.
+
+## FFmpeg
+
+ffmpeg is **not** bundled in the plugin. Lookup order (ffmpeg and ffprobe separately):
+
+1. `ffmpeg_path` / `ffprobe_path` setting
+2. `/opt/silo-ffmpeg/bin/ffmpeg`, `/opt/silo-ffmpeg/bin/ffprobe` (Silo's Docker image)
+3. `/usr/lib/jellyfin-ffmpeg/bin/{ffmpeg,ffprobe}`
+4. `/usr/lib/jellyfin-ffmpeg/{ffmpeg,ffprobe}`
+5. `PATH`
+
+## Unraid / Docker
+
+The plugin writes next to your media, so Silo's container needs **write** access. If you mounted `/mnt/user/data` as `ro`, change it to `rw`. Set `media_paths` to the path *as seen inside the Silo container* (e.g. `/mnt/user/data/tv`).
+
+## Installation
+
+1. Download `plugin-linux-amd64` (or `-arm64`) and `checksums.txt` from the latest GitHub Release.
+2. Install the plugin in Silo's admin plugin page using the binary matching your platform.
+3. Open the plugin settings, set **Media paths**, and enable Local metadata / artwork on the TV library.
+4. Try **Dry run** first, then run the task `Fill missing episode thumbnails` from Silo's scheduled tasks (or wait for the schedule). Refresh the library afterwards so Silo picks up the new images.
+
+## Configuration
+
+Settings group **Episode thumbnails** (`thumbnails`):
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `media_paths` | empty | Comma- or newline-separated root directories |
+| `min_percent` | `20` | 1–95 |
+| `max_percent` | `75` | 5–99 (raised to `min_percent` if lower) |
+| `thumb_suffix` | `-thumb.jpg` | Appended to the episode base name |
+| `ffmpeg_path` / `ffprobe_path` | empty | Optional overrides |
+| `max_per_run` | `0` | 0 = unlimited |
+| `dry_run` | `false` | Log only, write nothing |
+| `overwrite_existing` | `false` | Regenerate even if a sidecar exists |
+
+Settings group **Plugin logging** (`logging`): `level` = `debug|info|warn|error` (default `info`).
+
+## Development
+
+```sh
+make test              # go test -race ./...
+make vet
+make build-all         # dist/plugin-linux-{amd64,arm64}
+make checksums         # + dist/checksums.txt
+./dist/plugin-linux-amd64 manifest
+```
+
+Releases: push a `v*` tag; the workflow builds both binaries, verifies the manifest and publishes a GitHub Release. Keep `manifest.json` `version` and `var version` in `main.go` in sync.
+
+## License
+
+AGPL-3.0-or-later.
