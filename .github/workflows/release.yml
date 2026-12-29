@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -21,10 +23,28 @@ jobs:
         run: make checksums VERSION="${GITHUB_REF_NAME#v}"
       - name: Verify manifest
         run: ./dist/plugin-linux-amd64 manifest
+      - name: Generate index.json
+        run: ./scripts/generate-index.sh "${GITHUB_REF_NAME}"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/plugin-linux-amd64
             dist/plugin-linux-arm64
             dist/checksums.txt
+            index.json
           generate_release_notes: true
+      - name: Commit index.json to main
+        run: |
+          cp index.json "$RUNNER_TEMP/index.json"
+          git fetch origin main
+          git checkout -B main origin/main
+          cp "$RUNNER_TEMP/index.json" index.json
+          if git diff --quiet -- index.json && [ -n "$(git ls-files index.json)" ]; then
+            echo "index.json unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.json
+          git commit -m "chore: update index.json for ${GITHUB_REF_NAME}"
+          git push origin main

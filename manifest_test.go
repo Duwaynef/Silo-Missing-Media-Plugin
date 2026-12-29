@@ -81,3 +81,13 @@ func TestRunDryRunAndUnknownTask(t *testing.T) {
 		t.Error("unknown task should error")
 	}
 }
+
+func TestCatalogPresentation(t *testing.T) {
+	m, err := manifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.ValidateCatalogPresentation(m, "https://github.com/Duwaynef/Silo-Missing-Media-Plugin"); err != nil {
+		t.Fatal(err)
+	}
+}

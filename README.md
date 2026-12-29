@@ -29,7 +29,17 @@ ffmpeg is **not** bundled in the plugin. Lookup order (ffmpeg and ffprobe separa
 
 The plugin writes next to your media, so Silo's container needs **write** access. If you mounted `/mnt/user/data` as `ro`, change it to `rw`. Set `media_paths` to the path *as seen inside the Silo container* (e.g. `/mnt/user/data/tv`).
 
-## Installation
+## Quick Install (Custom Repository)
+
+In Silo go to **Admin → Integrations → Plugins → Repositories** and add this repository URL:
+
+```
+https://raw.githubusercontent.com/Duwaynef/Silo-Missing-Media-Plugin/main/index.json
+```
+
+The plugin then appears in the plugin list and can be installed from there. `index.json` is updated automatically on every release.
+
+## Installation (manual)
 
 1. Download `plugin-linux-amd64` (or `-arm64`) and `checksums.txt` from the latest GitHub Release.
 2. Install the plugin in Silo's admin plugin page using the binary matching your platform.

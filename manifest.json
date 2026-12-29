@@ -7,6 +7,19 @@
     { "os": "linux", "arch": "amd64" },
     { "os": "linux", "arch": "arm64" }
   ],
+  "presentation": {
+    "display_name": "Silo Missing Media",
+    "summary": "Fills missing TV episode thumbnails by extracting a random mid-episode frame with ffmpeg.",
+    "description_markdown": "Scans your configured TV folders and, for every episode without a local thumbnail, extracts a random frame from the middle of the episode with ffmpeg and saves it beside the video as `<episode>-thumb.jpg`.\n\nSilo reads these files natively when Local metadata / artwork is enabled.",
+    "setup_markdown": "1. Open the plugin settings and set **Media paths** to the folders as seen by Silo (for example `/mnt/user/data/tv`).\n2. Make sure those folders are writable by Silo.\n3. Enable Local metadata / artwork on the TV library.\n4. Try **Dry run** first, then run the scheduled task **Fill missing episode thumbnails**.",
+    "homepage_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
+    "source_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
+    "support_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/issues",
+    "changelog_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases",
+    "publisher_name": "Duwaynef",
+    "publisher_url": "https://github.com/Duwaynef",
+    "license_spdx": "AGPL-3.0-only"
+  },
   "capabilities": [
     {
       "type": "scheduled_task.v1",
