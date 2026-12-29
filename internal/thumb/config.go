@@ -29,6 +29,8 @@ type Config struct {
 	ClipEndpoint    string // optional CLIP sidecar URL
 	ClipCandidates  int    // candidate frames scored when CLIP is on
 	PreferAnimation bool   // for animated series, prefer cartoon frames over live-action ones (needs CLIP)
+	RecheckAuto     bool   // re-evaluate stills the plugin set automatically, replacing only with a better frame
+	OverwriteManual bool   // with RecheckAuto, also re-evaluate manually picked stills
 	LogLevel        slog.Level
 }
 
@@ -66,6 +68,8 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 				cfg.MaxPerRun = v
 			}
 			cfg.DryRun = boolean(f["dry_run"])
+			cfg.RecheckAuto = boolean(f["recheck_auto"])
+			cfg.OverwriteManual = boolean(f["overwrite_manual"])
 			if v, ok := f["quality_filter"]; ok && v != nil {
 				cfg.QualityFilter = boolean(v)
 			}

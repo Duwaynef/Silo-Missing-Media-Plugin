@@ -293,3 +293,95 @@ func TestRunStopsAfterTooManyFailures(t *testing.T) {
 		t.Errorf("calls=%d err=%v %+v", ff.calls, err, st)
 	}
 }
+
+// recheckSetup returns a fake Silo where e1 already has an episode still,
+// plus a history store seeded with entry for e1 (skipped when entry is nil).
+func recheckSetup(t *testing.T, entry *history.Entry) (*fillFake, *silo.Client, *history.Store) {
+	t.Helper()
+	dir := t.TempDir()
+	vids := map[string]string{}
+	for _, id := range []string{"e1", "e2", "e3"} {
+		p := filepath.Join(dir, id+".mkv")
+		touch(t, p)
+		vids[id] = p
+	}
+	f, c := startFake(t, vids)
+	hist, _ := history.Open(filepath.Join(dir, "h", "history.json"))
+	if entry != nil {
+		entry.ContentID = "e1"
+		entry.UpdatedAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+		_ = hist.Record(*entry)
+	}
+	return f, c, hist
+}
+
+func runRecheck(t *testing.T, c *silo.Client, hist *history.Store, auto, manual bool) Stats {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.RecheckAuto, cfg.OverwriteManual = auto, manual
+	st, err := (&Filler{Config: cfg, Silo: c, Frames: &fakeFramer{}, Log: quiet(), History: hist}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestRecheckSkipsStillsWithoutPluginHistory(t *testing.T) {
+	f, c, hist := recheckSetup(t, nil)
+	st := runRecheck(t, c, hist, true, true)
+	if _, ok := f.uploads["e1"]; ok || st.Rechecked != 0 || st.HadStill != 1 {
+		t.Errorf("TMDB/TVDB still touched: %v %+v", f.uploads, st)
+	}
+}
+
+func TestRecheckAutoOnlyManualProtected(t *testing.T) {
+	f, c, hist := recheckSetup(t, &history.Entry{Source: "manual", CLIPScore: 0.1})
+	st := runRecheck(t, c, hist, true, false)
+	if _, ok := f.uploads["e1"]; ok || st.Rechecked != 0 {
+		t.Errorf("manual pick re-evaluated: %v %+v", f.uploads, st)
+	}
+	f, c, hist = recheckSetup(t, &history.Entry{Source: "auto", CLIPScore: 0.1})
+	st = runRecheck(t, c, hist, true, false)
+	if _, ok := f.uploads["e1"]; !ok || st.Rechecked != 1 {
+		t.Errorf("auto still not re-evaluated: %v %+v", f.uploads, st)
+	}
+}
+
+func TestRecheckKeepsUnlessScoreHigher(t *testing.T) {
+	f, c, hist := recheckSetup(t, &history.Entry{Source: "auto", CLIPScore: 0.4})
+	st := runRecheck(t, c, hist, true, false) // new score 0.4 is not higher
+	if _, ok := f.uploads["e1"]; ok || st.Kept != 1 || st.Rechecked != 1 {
+		t.Errorf("equal score must keep: %v %+v", f.uploads, st)
+	}
+	f, c, hist = recheckSetup(t, &history.Entry{Source: "auto", CLIPScore: 0.9})
+	if st = runRecheck(t, c, hist, true, false); st.Kept != 1 || len(f.uploads["e1"]) > 0 {
+		t.Errorf("lower score must keep: %v %+v", f.uploads, st)
+	}
+	f, c, hist = recheckSetup(t, &history.Entry{Source: "auto", CLIPScore: 0.2})
+	if st = runRecheck(t, c, hist, true, false); st.Kept != 0 || f.uploads["e1"] == "" {
+		t.Errorf("higher score must replace: %v %+v", f.uploads, st)
+	}
+	if e, _ := hist.Get("e1"); e.CLIPScore != 0.4 {
+		t.Errorf("history not updated: %+v", e)
+	}
+	f, c, hist = recheckSetup(t, &history.Entry{Source: "auto"}) // no score recorded
+	if runRecheck(t, c, hist, true, false); f.uploads["e1"] == "" {
+		t.Errorf("entry without CLIP score must be replaceable: %v", f.uploads)
+	}
+}
+
+func TestRecheckOffLeavesStillsAlone(t *testing.T) {
+	f, c, hist := recheckSetup(t, &history.Entry{Source: "auto", CLIPScore: 0.1})
+	runRecheck(t, c, hist, false, false)
+	if _, ok := f.uploads["e1"]; ok {
+		t.Errorf("recheck off must not touch existing stills: %v", f.uploads)
+	}
+}
+
+func TestRecheckOverwriteManual(t *testing.T) {
+	f, c, hist := recheckSetup(t, &history.Entry{Source: "manual", CLIPScore: 0.1})
+	st := runRecheck(t, c, hist, true, true)
+	if f.uploads["e1"] == "" || st.Rechecked != 1 {
+		t.Errorf("manual pick should be re-evaluated: %v %+v", f.uploads, st)
+	}
+}

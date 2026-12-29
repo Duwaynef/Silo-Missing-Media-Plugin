@@ -30,6 +30,8 @@ type Stats struct {
 	Failed    int
 	Unripped  int  // episodes with no local file, skipped
 	Attempted int  // episodes tried this run (success or failure)
+	Kept      int  // recheck: existing still kept because the new frame did not score higher
+	Rechecked int  // recheck: episodes whose existing plugin still was re-evaluated
 	Skipped   int  // episodes left alone because the user picked a still by hand meanwhile
 	Limited   bool // stopped because max_per_run was reached or too many episodes failed
 }
@@ -86,9 +88,17 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			continue
 		}
 		st.Checked++
+		var old history.Entry
+		recheck := false
 		if ep.HasEpisodeStill {
-			st.HadStill++
-			continue
+			// A still from TMDB/TVDB (no plugin history) is never touched; the
+			// second pass only revisits stills this plugin chose itself.
+			e, ok := f.History.Get(ep.ContentID)
+			if !f.Config.RecheckAuto || !ok || !(e.Source == "auto" || (e.Source == "manual" && f.Config.OverwriteManual)) {
+				st.HadStill++
+				continue
+			}
+			old, recheck = e, true
 		}
 		if f.Config.MaxPerRun > 0 && st.Uploaded+st.WouldMake >= f.Config.MaxPerRun {
 			st.Limited = true
@@ -112,6 +122,16 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			continue
 		}
 		if f.Config.DryRun {
+			if recheck {
+				st.Rechecked++
+				if old.CLIPScore > 0 {
+					log.Info("dry run: would re-evaluate and replace the still only if the new CLIP score is higher", "episode", name, "file", path, "current_score", old.CLIPScore)
+				} else {
+					st.WouldMake++
+					log.Info("dry run: would replace the existing still (no CLIP score recorded)", "episode", name, "file", path)
+				}
+				continue
+			}
 			st.WouldMake++
 			log.Info("dry run: would generate and upload a still", "episode", name, "file", path)
 			continue
@@ -132,6 +152,15 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 		epCtx, cancel := context.WithTimeout(ctx, episodeTimeout)
 		prefer := f.Config.PreferAnimation && f.Config.ClipEndpoint != "" && silo.IsAnimatedSeries(ep.SeriesGenres)
 		fr, err := f.Frames.BestFrame(epCtx, path, ClipQuery(ep.SeriesTitle, ep.Title), prefer)
+		if err == nil && recheck {
+			st.Rechecked++
+			if fr.CLIPScore > 0 && old.CLIPScore > 0 && !(fr.CLIPScore > old.CLIPScore) {
+				cancel()
+				st.Kept++
+				log.Info("kept existing still (new score not higher)", "episode", name, "old_score", old.CLIPScore, "new_score", fr.CLIPScore)
+				continue
+			}
+		}
 		if err == nil {
 			if f.pickedByHand(ep.ContentID, startedAt) { // picked while the frame was being chosen
 				cancel()

@@ -26,7 +26,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.6.3"
+var version = "0.7.0"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -220,7 +220,7 @@ func (s *server) Run(_ context.Context, req *pluginv1.RunScheduledTaskRequest) (
 		s.runMu.Unlock()
 		log.Info("run finished", "libraries", st.Libraries, "series", st.Series, "episodes_checked", st.Checked,
 			"already_had_still", st.HadStill, "uploaded", st.Uploaded, "would_upload", st.WouldMake, "failed", st.Failed,
-			"unripped_skipped", st.Unripped, "limited", st.Limited, "error", err)
+			"unripped_skipped", st.Unripped, "rechecked", st.Rechecked, "kept", st.Kept, "limited", st.Limited, "error", err)
 	}()
 	return runResponse("started", now), nil
 }

@@ -1,6 +1,6 @@
 {
   "plugin_id": "community.silo-missing-media",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -123,7 +123,7 @@
       "key": "thumbnails",
       "title": "Episode thumbnails",
       "description": "How stills are generated. Frames are uploaded to Silo; nothing is written to the media folders.",
-      "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18},\"prefer_animation\":{\"type\":\"boolean\",\"default\":true}}}",
+      "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18},\"prefer_animation\":{\"type\":\"boolean\",\"default\":true},\"recheck_auto\":{\"type\":\"boolean\",\"default\":false},\"overwrite_manual\":{\"type\":\"boolean\",\"default\":false}}}",
       "admin_form": {
         "fields": [
           {
@@ -194,6 +194,22 @@
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "required": false,
             "default_value": true
+          },
+          {
+            "key": "recheck_auto",
+            "label": "Re-evaluate auto-updated episodes",
+            "description": "Re-evaluate previously auto-updated episodes and only replace the still if a better frame is found.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "required": false,
+            "default_value": false
+          },
+          {
+            "key": "overwrite_manual",
+            "label": "Also re-evaluate manual picks",
+            "description": "When Re-evaluate is on, also include manually picked thumbnails (off by default).",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "required": false,
+            "default_value": false
           },
           {
             "key": "dry_run",

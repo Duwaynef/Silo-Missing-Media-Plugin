@@ -214,7 +214,7 @@ func entry(key string, m map[string]any) *pluginv1.ConfigEntry {
 
 func TestParseEntries(t *testing.T) {
 	d := ParseEntries(nil)
-	if d.MinPercent != 20 || d.MaxPercent != 75 || d.MaxPerRun != 0 || d.DryRun || d.LogLevel != slog.LevelInfo ||
+	if d.MinPercent != 20 || d.MaxPercent != 75 || d.MaxPerRun != 0 || d.DryRun || d.RecheckAuto || d.OverwriteManual || d.LogLevel != slog.LevelInfo ||
 		d.SiloOrigin != "http://localhost:8080" || d.APIKey != "" || len(d.LibraryFilter) != 0 {
 		t.Errorf("defaults %+v", d)
 	}
@@ -258,5 +258,16 @@ func TestParseEntriesQualityAndClip(t *testing.T) {
 	}
 	if c := mk(map[string]any{"clip_candidates": 2}); c.ClipCandidates != 9 {
 		t.Errorf("min clamp: %d", c.ClipCandidates)
+	}
+}
+
+func TestParseEntriesRecheckOptions(t *testing.T) {
+	c := ParseEntries([]*pluginv1.ConfigEntry{entry("thumbnails", map[string]any{"recheck_auto": true, "overwrite_manual": true})})
+	if !c.RecheckAuto || !c.OverwriteManual {
+		t.Errorf("%+v", c)
+	}
+	c = ParseEntries([]*pluginv1.ConfigEntry{entry("thumbnails", map[string]any{})})
+	if c.RecheckAuto || c.OverwriteManual {
+		t.Errorf("must default to false: %+v", c)
 	}
 }

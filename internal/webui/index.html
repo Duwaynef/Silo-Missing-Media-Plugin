@@ -214,6 +214,13 @@ function relTime(iso) {
 }
 let curToken = 0;
 function stopPicker() { loadId++; if (aborter) aborter.abort(); aborter = null; }
+// withV adds ?v=<epoch ms of the last plugin update> (replacing any v/t buster)
+// so the browser never shows a cached series-fallback image after an upload.
+function withV(url, iso) {
+  const ms = Date.parse(iso); if (isNaN(ms)) return url;
+  const u = url.replace(/([?&])(v|t)=\d+(&|$)/g, (m, a, k, b) => b ? a : "").replace(/[?&]$/, "");
+  return u + (u.includes("?") ? "&" : "?") + "v=" + ms;
+}
 function showCurrent(ep) {
   stopPicker();
   const my = ++curToken;
@@ -232,7 +239,7 @@ function showCurrent(ep) {
   if (safeUrl(ep.still_url)) {
     const img = document.createElement("img"); img.alt = "Current thumbnail";
     img.onerror = () => { if (my === curToken) viaFrame(); };
-    img.src = ep.still_url; box.append(img);
+    img.src = ep.history && ep.history.updated_at ? withV(ep.still_url, ep.history.updated_at) : ep.still_url; box.append(img);
   } else viaFrame();
   const m = $("curmeta"); m.replaceChildren();
   const h = ep.history;
@@ -352,7 +359,7 @@ async function save(ep, f, btn, tile) {
       btn.classList.add("saved");
     }
     ep.has_still = true;
-    if (d && d.image_url) ep.still_url = d.image_url + (d.image_url.includes("?") ? "&" : "?") + "t=" + Date.now();
+    if (d && d.image_url) ep.still_url = d.image_url;
     ep.history = {source: "manual", timestamp: f.timestamp, clip_score: (tile && tile.score) || 0, updated_at: new Date().toISOString()};
     if (wasMissing) meta.missing = Math.max(0, meta.missing - 1);
     if (filterMode === "missing") { episodes = episodes.filter(x => x !== ep); meta.total = episodes.length; }
