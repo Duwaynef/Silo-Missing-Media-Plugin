@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "community.silo-missing-media",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -187,6 +187,24 @@
             "access": "admin"
           },
           {
+            "id": "missing-media-probe",
+            "method": "POST",
+            "path": "/missing-media/api/probe",
+            "access": "admin"
+          },
+          {
+            "id": "missing-media-frame",
+            "method": "POST",
+            "path": "/missing-media/api/frame",
+            "access": "admin"
+          },
+          {
+            "id": "missing-media-rank",
+            "method": "POST",
+            "path": "/missing-media/api/rank",
+            "access": "admin"
+          },
+          {
             "id": "missing-media-save",
             "method": "POST",
             "path": "/missing-media/api/save",
@@ -208,15 +226,15 @@
         }
       },
       "repo_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
-      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.0/checksums.txt",
+      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.1/checksums.txt",
       "binaries": {
         "linux/amd64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.0/plugin-linux-amd64",
-          "checksum": "b797400106a38c699061d251765c2559d3e87c2b80fe969ceb8a8ea91a1124f1"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.1/plugin-linux-amd64",
+          "checksum": "e4f838f0896e08fe23c53d725bb692cf3ececd882ac5efb293f39558473dc366"
         },
         "linux/arm64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.0/plugin-linux-arm64",
-          "checksum": "d1a97ad5f1babb1b0b8bc59488dc806d83bfc451349a3f2de9d2de87a90b1e9c"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.1/plugin-linux-arm64",
+          "checksum": "92208b0e2952169b5b7f6e2ae0199642f9516d76abca773f1db2ae9c650e638b"
         }
       }
     }
