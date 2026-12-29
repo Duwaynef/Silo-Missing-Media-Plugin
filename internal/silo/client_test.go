@@ -67,11 +67,19 @@ func newFake(t *testing.T) (*fake, *Client) {
 		}
 	})
 	mux.HandleFunc("GET /api/v2/catalog/series/{id}/seasons", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("limit") || r.URL.Query().Has("cursor") {
+			http.Error(w, `{"detail":"unknown query parameter"}`, 422)
+			return
+		}
 		writeJSON(w, map[string]any{"items": []map[string]any{
 			{"content_id": r.PathValue("id") + "-sn1", "season_number": 1, "title": "Season 1", "episode_count": 2},
 		}})
 	})
 	mux.HandleFunc("GET /api/v2/catalog/series/{id}/seasons/{num}/episodes", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("limit") || r.URL.Query().Has("cursor") {
+			http.Error(w, `{"detail":"unknown query parameter"}`, 422)
+			return
+		}
 		id := r.PathValue("id")
 		writeJSON(w, map[string]any{"items": []map[string]any{
 			{"content_id": id + "-e1", "season_number": 1, "episode_number": 1, "title": "Pilot", "files": []map[string]any{{"file_id": "f1"}}, "still_url": "http://x/a.jpg", "still_is_episode_still": true},

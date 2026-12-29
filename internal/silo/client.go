@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -261,19 +262,22 @@ func (c *Client) base() (string, error) {
 }
 
 // do sends a request and returns the body of a 2xx answer. Requests are
-// retried up to maxRetries times on 429/502/503/504, honoring Retry-After (up
+// retried up to maxRetries times on 429/502/503/504 (POST: 429/503 only), honoring Retry-After (up
 // to 8s) or backing off 250ms, 750ms, 1.5s, 3s. The body is a byte slice so
 // every attempt sends a fresh reader.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, profile bool) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		data, retryAfter, err := c.doOnce(ctx, method, path, query, body, contentType, profile)
 		var ae *APIError
-		if err == nil || attempt >= maxRetries || !errors.As(err, &ae) || !retryable(ae.Status) {
+		if err == nil || attempt >= maxRetries || !errors.As(err, &ae) || !retryable(method, ae.Status) {
 			return data, err
 		}
 		wait := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 1500 * time.Millisecond, 3000 * time.Millisecond}[attempt]
 		if retryAfter > 0 && retryAfter <= 8*time.Second {
 			wait = retryAfter
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < wait+2*time.Second {
+			return data, err // too little time left to wait and try again
 		}
 		slog.Warn("silo request will be retried", "path", path, "status", ae.Status, "attempt", attempt+1, "wait", wait)
 		select {
@@ -284,8 +288,14 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
-func retryable(status int) bool {
-	return status == 429 || status == 502 || status == 503 || status == 504
+// retryable reports whether a failed request may be repeated. Only idempotent
+// GETs are retried on gateway errors; an upload (POST) is retried only on 429
+// and 503, where Silo is known not to have processed it.
+func retryable(method string, status int) bool {
+	if method == http.MethodGet {
+		return status == 429 || status == 502 || status == 503 || status == 504
+	}
+	return status == 429 || status == 503
 }
 
 func parseRetryAfter(v string) time.Duration {
@@ -468,39 +478,25 @@ func (c *Client) ListSeries(ctx context.Context, libraryID string) ([]Series, er
 	return all, nil
 }
 
-// ListSeasons lists the seasons of a series.
+// ListSeasons lists the seasons of a series. The endpoint takes no query
+// parameters (Silo rejects unknown ones with HTTP 422), so it is one plain GET.
 func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, error) {
-	var seasons []Season
-	cursor := ""
-	for range maxPages {
-		var out struct {
-			Items []struct {
-				ContentID    string   `json:"content_id"`
-				SeasonNumber flexInt  `json:"season_number"`
-				Title        string   `json:"title"`
-				EpisodeCount flexInt  `json:"episode_count"`
-				IsSpecials   flexBool `json:"is_specials"`
-			} `json:"items"`
-			Page *pageInfo `json:"page"`
-		}
-		q := url.Values{"limit": {strconv.Itoa(pageLimit)}}
-		if cursor != "" {
-			q.Set("cursor", cursor)
-		}
-		if err := c.getJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", q, true, &out); err != nil {
-			return nil, err
-		}
-		for _, it := range out.Items {
-			seasons = append(seasons, Season{ContentID: it.ContentID, SeasonNumber: int(it.SeasonNumber), Title: it.Title,
-				EpisodeCount: int(it.EpisodeCount), IsSpecials: bool(it.IsSpecials)})
-		}
-		if out.Page == nil || !out.Page.HasMore || out.Page.NextCursor == "" || out.Page.NextCursor == cursor {
-			break
-		}
-		cursor = out.Page.NextCursor
+	var out struct {
+		Items []struct {
+			ContentID    string   `json:"content_id"`
+			SeasonNumber flexInt  `json:"season_number"`
+			Title        string   `json:"title"`
+			EpisodeCount flexInt  `json:"episode_count"`
+			IsSpecials   flexBool `json:"is_specials"`
+		} `json:"items"`
 	}
-	if seasons == nil {
-		seasons = []Season{}
+	if err := c.getJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", nil, true, &out); err != nil {
+		return nil, err
+	}
+	seasons := make([]Season, 0, len(out.Items))
+	for _, it := range out.Items {
+		seasons = append(seasons, Season{ContentID: it.ContentID, SeasonNumber: int(it.SeasonNumber), Title: it.Title,
+			EpisodeCount: int(it.EpisodeCount), IsSpecials: bool(it.IsSpecials)})
 	}
 	return seasons, nil
 }
@@ -510,29 +506,7 @@ func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, er
 // is false when series artwork stands in, and absent when provenance is unknown
 // (an absent flag with a URL counts as a still).
 func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum int) ([]Episode, error) {
-	var eps []Episode
-	cursor := ""
-	for range maxPages {
-		page, next, err := c.listEpisodesPage(ctx, seriesID, seasonNum, cursor)
-		if err != nil {
-			return nil, err
-		}
-		eps = append(eps, page...)
-		if next == "" || next == cursor {
-			break
-		}
-		cursor = next
-	}
-	if eps == nil {
-		eps = []Episode{}
-	}
-	return eps, nil
-}
-
-// listEpisodesPage reads one page and returns the next cursor ("" when done).
-func (c *Client) listEpisodesPage(ctx context.Context, seriesID string, seasonNum int, cursor string) ([]Episode, string, error) {
 	var out struct {
-		Page  *pageInfo `json:"page"`
 		Items []struct {
 			ContentID     string  `json:"content_id"`
 			SeasonNumber  flexInt `json:"season_number"`
@@ -548,12 +522,8 @@ func (c *Client) listEpisodesPage(ctx context.Context, seriesID string, seasonNu
 		} `json:"items"`
 	}
 	path := "/api/v2/catalog/series/" + url.PathEscape(seriesID) + "/seasons/" + strconv.Itoa(seasonNum) + "/episodes"
-	q := url.Values{"limit": {strconv.Itoa(pageLimit)}}
-	if cursor != "" {
-		q.Set("cursor", cursor)
-	}
-	if err := c.getJSON(ctx, path, q, true, &out); err != nil {
-		return nil, "", err
+	if err := c.getJSON(ctx, path, nil, true, &out); err != nil {
+		return nil, err
 	}
 	eps := make([]Episode, 0, len(out.Items))
 	for _, it := range out.Items {
@@ -575,11 +545,7 @@ func (c *Client) listEpisodesPage(ctx context.Context, seriesID string, seasonNu
 			HasEpisodeStill: it.StillURL != "" && (it.IsEpStill == nil || bool(*it.IsEpStill)),
 		})
 	}
-	next := ""
-	if out.Page != nil && out.Page.HasMore {
-		next = out.Page.NextCursor
-	}
-	return eps, next, nil
+	return eps, nil
 }
 
 // Crawl is the result of ListAllEpisodes.
@@ -820,12 +786,33 @@ func (c *Client) loadSeriesFiles(ctx context.Context, seriesID string) (*seriesF
 // match is skipped when the season is 0/unknown so a missing season number
 // can never pick another episode's file.
 func (c *Client) ResolveFilePath(ctx context.Context, ep Episode) (string, error) {
+	p, fromCache, err := c.resolveFilePath(ctx, ep)
+	if err != nil || !fromCache {
+		return p, err
+	}
+	if _, serr := os.Stat(p); serr == nil {
+		return p, nil
+	}
+	// The cached path may be stale (renamed file): refetch the series once.
+	c.mu.Lock()
+	delete(c.files, ep.SeriesID)
+	c.mu.Unlock()
+	p2, _, err2 := c.resolveFilePath(ctx, ep)
+	if err2 != nil {
+		return p, nil
+	}
+	return p2, nil
+}
+
+// resolveFilePath does the lookup; fromCache is true when the path came from
+// the series file list.
+func (c *Client) resolveFilePath(ctx context.Context, ep Episode) (string, bool, error) {
 	var sf *seriesFiles
 	if ep.SeriesID != "" {
 		var err error
 		sf, err = c.loadSeriesFiles(ctx, ep.SeriesID)
 		if err != nil && ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 		if err != nil {
 			slog.Warn("could not list series files; falling back to the episode's own files", "series_id", ep.SeriesID, "err", err)
@@ -838,16 +825,16 @@ func (c *Client) ResolveFilePath(ctx context.Context, ep Episode) (string, error
 				continue
 			}
 			if p := sf.byID[f.FileID]; p != "" {
-				return p, nil
+				return p, true, nil
 			}
 		}
 	}
 	p, err := c.GetItemFilePath(ctx, ep.ContentID)
 	if err == nil {
-		return p, nil
+		return p, false, nil
 	}
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return "", false, ctx.Err()
 	}
 	if sf != nil && ep.SeasonNumber != 0 {
 		for _, f := range sf.list {
@@ -856,9 +843,9 @@ func (c *Client) ResolveFilePath(ctx context.Context, ep Episode) (string, error
 				last = f.first
 			}
 			if f.season != 0 && f.season == ep.SeasonNumber && ep.EpisodeNumber >= f.first && ep.EpisodeNumber <= last {
-				return f.path, nil
+				return f.path, true, nil
 			}
 		}
 	}
-	return "", err
+	return "", false, err
 }

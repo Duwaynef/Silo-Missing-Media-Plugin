@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,5 +86,23 @@ func TestRunWhileRunningIsRejected(t *testing.T) {
 	}
 	if f.calls != 1 {
 		t.Fatalf("calls=%d", f.calls)
+	}
+}
+
+func TestKeepalivePingsWhileRunning(t *testing.T) {
+	s := &server{keepaliveEvery: 5 * time.Millisecond}
+	var n atomic.Int32
+	s.ping = func(context.Context) { n.Add(1) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.keepalive(ctx); close(done) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for n.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if n.Load() < 2 {
+		t.Fatalf("pings = %d", n.Load())
 	}
 }

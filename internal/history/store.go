@@ -32,6 +32,7 @@ type Store struct {
 	path string
 	mu   sync.Mutex
 	m    map[string]Entry
+	lazy func() string // set until the file is first read
 }
 
 // pluginDir is where Silo mounts plugin data when /config exists.
@@ -57,6 +58,26 @@ func DefaultPath() string {
 		base = os.TempDir()
 	}
 	return filepath.Join(base, "silo-missing-media", "history.json")
+}
+
+// Lazy returns a store that resolves its path and reads the file only on first
+// use, so merely starting (or printing the manifest) touches no directories.
+func Lazy(pathFn func() string) *Store {
+	return &Store{m: map[string]Entry{}, lazy: pathFn}
+}
+
+// ensureLocked performs the deferred load. The caller holds s.mu.
+func (s *Store) ensureLocked() {
+	if s.lazy == nil {
+		return
+	}
+	fn := s.lazy
+	s.lazy = nil
+	loaded, err := Open(fn())
+	if err != nil {
+		slog.Warn("could not read update history", "error", err)
+	}
+	s.path, s.m = loaded.path, loaded.m
 }
 
 // Open loads the store at path (a missing file is an empty store). A corrupt
@@ -102,6 +123,7 @@ func (s *Store) Record(e Entry) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLocked()
 	s.m[e.ContentID] = e
 	return s.saveLocked()
 }
@@ -113,6 +135,7 @@ func (s *Store) Get(contentID string) (Entry, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureLocked()
 	e, ok := s.m[contentID]
 	return e, ok
 }
@@ -123,6 +146,7 @@ func (s *Store) List() []Entry {
 		return nil
 	}
 	s.mu.Lock()
+	s.ensureLocked()
 	out := make([]Entry, 0, len(s.m))
 	for _, e := range s.m {
 		out = append(out, e)

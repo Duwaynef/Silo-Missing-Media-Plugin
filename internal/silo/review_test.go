@@ -86,27 +86,23 @@ func TestResolveFilePathSafeOrdering(t *testing.T) {
 	}
 }
 
-func TestListSeasonsAndEpisodesPaginate(t *testing.T) {
-	var limits []string
+// Silo rejects unknown query parameters with 422, so seasons and episodes
+// must be read with a plain GET and no limit/cursor.
+func TestListSeasonsAndEpisodesSendNoQuery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/profiles"):
+		if strings.HasSuffix(r.URL.Path, "/profiles") {
 			_, _ = w.Write([]byte(`{"items":[{"id":"p","is_primary":true}]}`))
+			return
+		}
+		if r.URL.RawQuery != "" {
+			http.Error(w, `{"detail":"unknown query parameter"}`, 422)
+			return
+		}
+		switch {
 		case strings.HasSuffix(r.URL.Path, "/seasons"):
-			limits = append(limits, q.Get("limit"))
-			if q.Get("cursor") == "" {
-				_, _ = w.Write([]byte(`{"items":[{"content_id":"a","season_number":1}],"page":{"has_more":true,"next_cursor":"c2"}}`))
-			} else {
-				_, _ = w.Write([]byte(`{"items":[{"content_id":"b","season_number":2}],"page":{"has_more":false}}`))
-			}
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"a","season_number":1},{"content_id":"b","season_number":2}]}`))
 		case strings.HasSuffix(r.URL.Path, "/episodes"):
-			limits = append(limits, q.Get("limit"))
-			if q.Get("cursor") == "" {
-				_, _ = w.Write([]byte(`{"items":[{"content_id":"e1","episode_number":1}],"page":{"has_more":true,"next_cursor":"c2"}}`))
-			} else {
-				_, _ = w.Write([]byte(`{"items":[{"content_id":"e2","episode_number":2}],"page":{"has_more":true,"next_cursor":"c2"}}`))
-			}
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"e1","episode_number":1},{"content_id":"e2","episode_number":2}]}`))
 		}
 	}))
 	defer srv.Close()
@@ -115,13 +111,31 @@ func TestListSeasonsAndEpisodesPaginate(t *testing.T) {
 	if err != nil || len(seasons) != 2 || seasons[1].SeasonNumber != 2 {
 		t.Fatalf("seasons %+v %v", seasons, err)
 	}
-	eps, err := c.ListEpisodes(context.Background(), "s", 1) // repeated cursor must not loop forever
+	eps, err := c.ListEpisodes(context.Background(), "s", 1)
 	if err != nil || len(eps) != 2 {
 		t.Fatalf("episodes %+v %v", eps, err)
 	}
-	for _, l := range limits {
-		if l != "200" {
-			t.Errorf("limit = %q", l)
+}
+
+func TestUploadRetriesOnlyOn429And503(t *testing.T) {
+	for status, want := range map[int]int32{502: 1, 504: 1, 503: 2, 429: 2} {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/profiles") {
+				_, _ = w.Write([]byte(`{"items":[{"id":"p","is_primary":true}]}`))
+				return
+			}
+			if hits.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, `{"detail":"x"}`, status)
+				return
+			}
+			_, _ = w.Write([]byte(`{"content_id":"e"}`))
+		}))
+		_, _ = New(srv.URL, "k").UploadStill(context.Background(), "e", []byte("jpg"))
+		srv.Close()
+		if hits.Load() != want {
+			t.Errorf("status %d: %d upload attempts, want %d", status, hits.Load(), want)
 		}
 	}
 }

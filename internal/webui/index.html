@@ -171,7 +171,7 @@ function fmtTime(sec) {
   return h ? h + ":" + p(m) + ":" + p(s) : p(m) + ":" + p(s);
 }
 function renderList() {
-  const ul = $("list"); ul.replaceChildren();
+  const ul = $("list"), keepTop = ul.scrollTop; ul.replaceChildren();
   for (const ep of episodes) {
     const li = document.createElement("li");
     if (current && current.content_id === ep.content_id) li.className = "sel";
@@ -190,6 +190,7 @@ function renderList() {
     li.onclick = () => select(ep);
     ul.append(li);
   }
+  ul.scrollTop = keepTop;
 }
 function select(ep) { current = ep; renderList(); $("title").textContent = epCode(ep) + " · " + (ep.title || "Untitled"); $("path").textContent = ep.series_title; $("reroll").disabled = false; roll(); }
 
@@ -295,7 +296,7 @@ async function save(ep, f, btn, tile) {
     renderList();
     if (!stale()) setStatus("Uploaded " + f.label + " to Silo as the episode still.", "ok");
   } catch (e) { if (!stale()) setStatus("Upload failed: " + e.message, "err"); }
-  finally { if (!stale()) document.querySelectorAll(".frame").forEach(x => x.disabled = false); }
+  finally { if (!stale()) document.querySelectorAll(".frame:not(.ph)").forEach(x => x.disabled = false); }
 }
 let timer;
 $("q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => loadList(false), 250); });

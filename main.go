@@ -26,7 +26,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.6.1"
+var version = "0.6.2"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -43,9 +43,45 @@ type server struct {
 	base context.Context
 	// newFiller builds the filler for a background run; overridden in tests.
 	newFiller func(cfg thumb.Config, log *slog.Logger) (runner, error)
+	// ping keeps Silo from idle-stopping the plugin during a long run; nil
+	// uses the host's GetHostInfo.
+	ping           func(ctx context.Context)
+	keepaliveEvery time.Duration
 
 	runMu sync.Mutex
 	run   runState
+}
+
+// keepaliveInterval is how often a running fill pings Silo. Silo stops a
+// non-resident plugin after 30 minutes without RPC activity (HTTP calls to
+// /api/v2 do not count).
+const keepaliveInterval = 5 * time.Minute
+
+func (s *server) keepalive(ctx context.Context) {
+	every := s.keepaliveEvery
+	if every <= 0 {
+		every = keepaliveInterval
+	}
+	ping := s.ping
+	if ping == nil {
+		ping = func(ctx context.Context) {
+			if h := runtime.Host(); h != nil {
+				pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				_, _ = h.GetHostInfo(pctx)
+			}
+		}
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			ping(ctx)
+		}
+	}
 }
 
 // runTimeout is the safety cap on one background run.
@@ -82,11 +118,8 @@ func (s *server) taskStatus() webui.TaskStatusSnapshot {
 func newServer() *server {
 	s := &server{cfg: thumb.DefaultConfig(), base: context.Background()}
 	s.newFiller = s.defaultFiller
-	hist, err := history.Open(history.DefaultPath())
-	if err != nil {
-		slog.Warn("could not read update history", "error", err)
-	}
-	s.hist = hist
+	// Opened lazily so `plugin manifest` never touches /config.
+	s.hist = history.Lazy(history.DefaultPath)
 	s.web = &webui.Handler{Config: s.config, History: s.hist, TaskStatus: s.taskStatus}
 	return s
 }
@@ -173,7 +206,12 @@ func (s *server) Run(_ context.Context, req *pluginv1.RunScheduledTaskRequest) (
 	go func() {
 		ctx, cancel := context.WithTimeout(base, runTimeout)
 		defer cancel()
+		kaCtx, stopKA := context.WithCancel(ctx)
+		kaDone := make(chan struct{})
+		go func() { defer close(kaDone); s.keepalive(kaCtx) }()
 		st, err := filler.Run(ctx)
+		stopKA()
+		<-kaDone
 		s.runMu.Lock()
 		s.run.running, s.run.finishedAt, s.run.lastStats, s.run.lastErr = false, time.Now(), st, ""
 		if err != nil {

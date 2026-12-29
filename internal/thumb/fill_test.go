@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
@@ -21,6 +24,8 @@ type fillFake struct {
 	mu      sync.Mutex
 	uploads map[string]string
 	epHits  int
+	// uploadStatus, when set, is returned by the upload endpoint.
+	uploadStatus int
 }
 
 func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
@@ -63,6 +68,10 @@ func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
 		j(w, map[string]any{"items": items})
 	})
 	mux.HandleFunc("POST /api/v2/admin/items/{id}/images/upload", func(w http.ResponseWriter, r *http.Request) {
+		if f.uploadStatus != 0 {
+			http.Error(w, `{"detail":"nope"}`, f.uploadStatus)
+			return
+		}
 		_ = r.ParseMultipartForm(1 << 20)
 		file, _, _ := r.FormFile("image")
 		data, _ := io.ReadAll(file)
@@ -196,7 +205,7 @@ func (f *failFramer) BestFrame(context.Context, string, string, bool) (Frame, er
 	return Frame{}, errors.New("broken file")
 }
 
-func TestMaxPerRunCountsFailures(t *testing.T) {
+func TestFailuresDoNotSpendMaxPerRunBudget(t *testing.T) {
 	dir := t.TempDir()
 	v2, v3 := filepath.Join(dir, "two.mkv"), filepath.Join(dir, "three.mkv")
 	touch(t, v2)
@@ -209,7 +218,78 @@ func TestMaxPerRunCountsFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ff.calls != 1 || st.Failed != 1 || st.Uploaded != 0 || !st.Limited || st.Attempted != 1 {
-		t.Errorf("failures must count toward max_per_run: calls=%d %+v", ff.calls, st)
+	if ff.calls != 2 || st.Failed != 2 || st.Uploaded != 0 || st.Limited {
+		t.Errorf("failures must not use up max_per_run: calls=%d %+v", ff.calls, st)
+	}
+}
+
+func TestRunStopsOnForbiddenUpload(t *testing.T) {
+	dir := t.TempDir()
+	v2, v3 := filepath.Join(dir, "two.mkv"), filepath.Join(dir, "three.mkv")
+	touch(t, v2)
+	touch(t, v3)
+	f, c := startFake(t, map[string]string{"e2": v2, "e3": v3})
+	f.uploadStatus = http.StatusForbidden
+	fr := &fakeFramer{}
+	st, err := (&Filler{Config: DefaultConfig(), Silo: c, Frames: fr, Log: quiet()}).Run(context.Background())
+	if err == nil || len(fr.prefer) != 1 || st.Failed != 1 {
+		t.Errorf("403 must stop the run: err=%v frames=%d %+v", err, len(fr.prefer), st)
+	}
+}
+
+func TestRunDoesNotOverwriteHandPickedStill(t *testing.T) {
+	dir := t.TempDir()
+	v2, v3 := filepath.Join(dir, "two.mkv"), filepath.Join(dir, "three.mkv")
+	touch(t, v2)
+	touch(t, v3)
+	f, c := startFake(t, map[string]string{"e2": v2, "e3": v3})
+	hist, _ := history.Open(filepath.Join(dir, "h", "history.json"))
+	// e2 was picked by hand "in the future", i.e. after the run started.
+	_ = hist.Record(history.Entry{ContentID: "e2", Source: "manual", UpdatedAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)})
+	st, err := (&Filler{Config: DefaultConfig(), Silo: c, Frames: &fakeFramer{}, Log: quiet(), History: hist}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.uploads["e2"]; ok || st.Skipped != 1 || st.Uploaded != 1 {
+		t.Errorf("hand-picked still overwritten: uploads=%v %+v", f.uploads, st)
+	}
+}
+
+func TestRunStopsAfterTooManyFailures(t *testing.T) {
+	dir := t.TempDir()
+	vids := map[string]string{}
+	var items []map[string]any
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("x%d", i)
+		p := filepath.Join(dir, id+".mkv")
+		touch(t, p)
+		vids[id] = p
+		items = append(items, map[string]any{"content_id": id, "season_number": 1, "episode_number": i + 1, "title": id, "files": []map[string]any{{"file_id": "f-" + id}}})
+	}
+	_, c := startFake(t, vids)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/catalog/series/s/seasons/1/episodes" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			return
+		}
+		u, _ := url.Parse(c.Origin)
+		r.URL.Scheme, r.URL.Host, r.RequestURI = "http", u.Host, ""
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		defer resp.Body.Close()
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	ff := &failFramer{}
+	st, err := (&Filler{Config: DefaultConfig(), Silo: silo.New(srv.URL, "key"), Frames: ff, Log: quiet()}).Run(context.Background())
+	if err != nil || ff.calls != maxFailuresPerRun || !st.Limited {
+		t.Errorf("calls=%d err=%v %+v", ff.calls, err, st)
 	}
 }

@@ -12,6 +12,10 @@ import (
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 )
 
+// maxFailuresPerRun stops a run once this many episodes failed, so broken
+// files cannot keep it busy (and its max_per_run budget is only spent on uploads).
+const maxFailuresPerRun = 25
+
 // episodeTimeout bounds the work (frame picking and upload) for one episode.
 const episodeTimeout = 3 * time.Minute
 
@@ -25,8 +29,9 @@ type Stats struct {
 	WouldMake int // dry-run
 	Failed    int
 	Unripped  int  // episodes with no local file, skipped
-	Attempted int  // episodes tried this run (success or failure); counts toward max_per_run
-	Limited   bool // stopped because max_per_run was reached
+	Attempted int  // episodes tried this run (success or failure)
+	Skipped   int  // episodes left alone because the user picked a still by hand meanwhile
+	Limited   bool // stopped because max_per_run was reached or too many episodes failed
 }
 
 // Framer produces the best full-quality JPEG for a video.
@@ -57,6 +62,8 @@ func ClipQuery(seriesTitle, episodeTitle string) string {
 // Run processes every TV library. It returns ctx.Err() if cancelled.
 func (f *Filler) Run(ctx context.Context) (Stats, error) {
 	var st Stats
+	startedAt := time.Now()
+	epFailures := 0
 	log := f.Log
 	if log == nil {
 		log = slog.Default()
@@ -83,7 +90,12 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			st.HadStill++
 			continue
 		}
-		if f.Config.MaxPerRun > 0 && st.Attempted >= f.Config.MaxPerRun {
+		if f.Config.MaxPerRun > 0 && st.Uploaded+st.WouldMake >= f.Config.MaxPerRun {
+			st.Limited = true
+			break
+		}
+		if epFailures >= maxFailuresPerRun {
+			log.Warn("stopping the run: too many episodes failed", "failures", epFailures)
 			st.Limited = true
 			break
 		}
@@ -95,6 +107,7 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 				return st, ctx.Err()
 			}
 			st.Failed++
+			epFailures++
 			log.Warn("no file path", "episode", name, "error", err)
 			continue
 		}
@@ -108,13 +121,23 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 		}
 		if _, err := os.Stat(path); err != nil {
 			st.Failed++
+			epFailures++
 			log.Warn("video file not readable by the plugin", "episode", name, "file", path, "error", err)
+			continue
+		}
+		if f.pickedByHand(ep.ContentID, startedAt) {
+			st.Skipped++
 			continue
 		}
 		epCtx, cancel := context.WithTimeout(ctx, episodeTimeout)
 		prefer := f.Config.PreferAnimation && f.Config.ClipEndpoint != "" && silo.IsAnimatedSeries(ep.SeriesGenres)
 		fr, err := f.Frames.BestFrame(epCtx, path, ClipQuery(ep.SeriesTitle, ep.Title), prefer)
 		if err == nil {
+			if f.pickedByHand(ep.ContentID, startedAt) { // picked while the frame was being chosen
+				cancel()
+				st.Skipped++
+				continue
+			}
 			_, err = f.Silo.UploadStill(epCtx, ep.ContentID, fr.JPEG)
 		}
 		cancel()
@@ -122,7 +145,14 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			if ctx.Err() != nil {
 				return st, ctx.Err()
 			}
+			var ae *silo.APIError
+			if errors.As(err, &ae) && (ae.Status == 401 || ae.Status == 403) {
+				st.Failed++
+				log.Error("Silo refused the upload; stopping the run", "episode", name, "error", err)
+				return st, err
+			}
 			st.Failed++
+			epFailures++
 			log.Warn("still failed", "episode", name, "error", err)
 			continue
 		}
@@ -135,4 +165,15 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 		log.Info("still uploaded", "episode", name, "file", path)
 	}
 	return st, nil
+}
+
+// pickedByHand reports whether the user saved a still for the episode in the
+// picker after startedAt; a long background run must not overwrite it.
+func (f *Filler) pickedByHand(contentID string, startedAt time.Time) bool {
+	e, ok := f.History.Get(contentID)
+	if !ok || e.Source != "manual" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, e.UpdatedAt)
+	return err == nil && t.After(startedAt)
 }
