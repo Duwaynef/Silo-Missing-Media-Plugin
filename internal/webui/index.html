@@ -85,9 +85,14 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 "use strict";
 const csrf = document.documentElement.dataset.csrfToken || "";
 // Works behind Silo's plugin proxy prefix: derive the base from the page URL.
-const base = location.pathname.slice(0, location.pathname.lastIndexOf("/missing-media")) + "/missing-media";
+const mmAt = location.pathname.lastIndexOf("/missing-media");
+const base = (mmAt >= 0 ? location.pathname.slice(0, mmAt) : "") + "/missing-media";
 const $ = id => document.getElementById(id);
 if (window.self === window.top) $("back-link").hidden = false;
+let meta = {total: 0, missing: 0, warnings: 0, refreshing: false};
+function renderCount() {
+  $("count").textContent = meta.total + " episode" + (meta.total === 1 ? "" : "s") + " shown · " + meta.missing + " missing a still" + (meta.warnings ? " · " + meta.warnings + " series could not be read" : "") + (meta.refreshing ? " · refreshing…" : "");
+}
 let filterMode = "missing", episodes = [], current = null, loadId = 0, listToken = 0, aborter = null, pollTimer = null;
 
 async function api(path, opts) {
@@ -126,9 +131,11 @@ async function loadList(force) {
       pollTimer = setTimeout(() => { if (my === listToken) loadList(false); }, 1500);
       return;
     }
-    $("count").textContent = d.total + " episode" + (d.total === 1 ? "" : "s") + " shown · " + d.missing + " missing a still" + (d.warnings ? " · " + d.warnings + " series could not be read" : "");
+    meta = {total: d.total, missing: d.missing, warnings: d.warnings || 0, refreshing: !!d.refreshing};
+    renderCount();
     renderSkipped(d);
     renderList();
+    if (d.refreshing) pollTimer = setTimeout(() => { if (my === listToken) loadList(false); }, 1500);
   } catch (e) {
     if (my !== listToken) return;
     episodes = []; renderList();
@@ -258,18 +265,25 @@ async function roll() {
   finally { if (!stale()) $("reroll").disabled = false; }
 }
 async function save(ep, f, btn, tile) {
+  const my = loadId, stale = () => my !== loadId; // the user may open another episode mid-upload
   setStatus("Uploading " + f.label + " to Silo…", "muted");
   document.querySelectorAll(".frame").forEach(x => x.disabled = true);
   try {
     const d = await post("/api/save", {content_id: ep.content_id, timestamp: f.timestamp, clip_score: (tile && tile.score) || 0});
-    document.querySelectorAll(".frame.saved").forEach(x => x.classList.remove("saved"));
-    btn.classList.add("saved");
+    const wasMissing = !ep.has_still;
+    if (!stale()) {
+      document.querySelectorAll(".frame.saved").forEach(x => x.classList.remove("saved"));
+      btn.classList.add("saved");
+    }
     ep.has_still = true;
     ep.history = {source: "manual", timestamp: f.timestamp, clip_score: (tile && tile.score) || 0, updated_at: new Date().toISOString()};
+    if (wasMissing) meta.missing = Math.max(0, meta.missing - 1);
+    if (filterMode === "missing") { episodes = episodes.filter(x => x !== ep); meta.total = episodes.length; }
+    renderCount();
     renderList();
-    setStatus("Uploaded " + f.label + " to Silo as the episode still.", "ok");
-  } catch (e) { setStatus("Upload failed: " + e.message, "err"); }
-  finally { document.querySelectorAll(".frame").forEach(x => x.disabled = false); }
+    if (!stale()) setStatus("Uploaded " + f.label + " to Silo as the episode still.", "ok");
+  } catch (e) { if (!stale()) setStatus("Upload failed: " + e.message, "err"); }
+  finally { if (!stale()) document.querySelectorAll(".frame").forEach(x => x.disabled = false); }
 }
 let timer;
 $("q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => loadList(false), 250); });

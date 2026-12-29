@@ -30,7 +30,11 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 	if !g.QualityFilter && g.ClipEndpoint == "" {
 		return g.FFmpegGenerator.Generate(ctx, video, dest)
 	}
-	pk, err := g.pick(ctx, video, EpisodeQuery(video), false)
+	duration, derr := g.Duration(ctx, video)
+	if derr != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	pk, err := g.pick(ctx, video, EpisodeQuery(video), duration, derr == nil, false)
 	if err != nil {
 		return err
 	}
@@ -43,11 +47,19 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 // frames unless every candidate looks live-action.
 func (g *SmartGenerator) BestFrame(ctx context.Context, video, query string, preferAnimation bool) (Frame, error) {
 	var pk picked
+	// Probe the duration once; both the random and the CLIP/quality paths reuse it.
+	duration, derr := g.Duration(ctx, video)
+	if derr != nil && ctx.Err() != nil {
+		return Frame{}, ctx.Err()
+	}
+	if derr != nil {
+		duration = 0 // unknown: a safe fixed offset
+	}
 	if !g.QualityFilter && g.ClipEndpoint == "" {
-		pk.ts = g.randomTimestamp(ctx, video)
+		pk.ts = g.randomTimestamp(duration)
 	} else {
 		var err error
-		if pk, err = g.pick(ctx, video, query, preferAnimation); err != nil {
+		if pk, err = g.pick(ctx, video, query, duration, derr == nil, preferAnimation); err != nil {
 			return Frame{}, err
 		}
 	}
@@ -71,11 +83,7 @@ type picked struct {
 }
 
 // randomTimestamp is the plain single-random-frame choice.
-func (g *SmartGenerator) randomTimestamp(ctx context.Context, video string) float64 {
-	duration, err := g.Duration(ctx, video)
-	if err != nil {
-		duration = 0 // unknown: a safe fixed offset
-	}
+func (g *SmartGenerator) randomTimestamp(duration float64) float64 {
 	rnd := g.Rand
 	if rnd == nil {
 		rnd = rand.Float64
@@ -84,17 +92,14 @@ func (g *SmartGenerator) randomTimestamp(ctx context.Context, video string) floa
 }
 
 // pick chooses the timestamp of the best candidate frame.
-func (g *SmartGenerator) pick(ctx context.Context, video, query string, preferAnimation bool) (picked, error) {
+// durationKnown is false when ffprobe failed (duration is then 0).
+func (g *SmartGenerator) pick(ctx context.Context, video, query string, duration float64, durationKnown, preferAnimation bool) (picked, error) {
 	log := g.Log
 	if log == nil {
 		log = slog.Default()
 	}
-	duration, err := g.Duration(ctx, video)
-	if err != nil {
-		if ctx.Err() != nil {
-			return picked{}, ctx.Err()
-		}
-		return picked{ts: g.randomTimestamp(ctx, video)}, nil // unknown duration: single safe frame
+	if !durationKnown {
+		return picked{ts: g.randomTimestamp(duration)}, nil // unknown duration: single safe frame
 	}
 	n := qualityOnlyCandidates
 	if g.ClipEndpoint != "" {
@@ -155,7 +160,7 @@ func (g *SmartGenerator) pick(ctx context.Context, video, query string, preferAn
 		}
 	}
 	if len(all) == 0 {
-		return picked{ts: g.randomTimestamp(ctx, video)}, nil
+		return picked{ts: g.randomTimestamp(duration)}, nil
 	}
 	pool := all // never skip an episode just because it is dark
 	if g.QualityFilter && len(good) > 0 {

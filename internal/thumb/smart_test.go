@@ -29,7 +29,7 @@ func smartFixture(t *testing.T) (g *SmartGenerator, video, dest string) {
 		t.Fatal(err)
 	}
 	probe := fakeExe(t, dir, "ffprobe", `echo 1000`)
-	ffmpeg := fakeExe(t, dir, "ffmpeg", `ss=""; prev=""; vf=""; for a; do [ "$prev" = "-ss" ] && ss="$a"; [ "$a" = "-vf" ] && vf=1; prev="$a"; out="$a"; done
+	ffmpeg := fakeExe(t, dir, "ffmpeg", `ss=""; prev=""; vf=""; for a; do [ "$prev" = "-ss" ] && ss="$a"; case "$a" in *scale=320*) vf=1;; esac; prev="$a"; out="$a"; done
 if [ -n "$vf" ]; then
   if [ "${ss%%.*}" -lt 400 ]; then cp `+dark+` "$out"; else cp `+good+` "$out"; fi
 else

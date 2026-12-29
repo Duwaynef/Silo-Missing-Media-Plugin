@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -15,6 +16,17 @@ import (
 	"strings"
 	"time"
 )
+
+// toolTimeout bounds a single ffprobe/ffmpeg run.
+const toolTimeout = 60 * time.Second
+
+// withToolTimeout applies toolTimeout unless ctx already has a tighter deadline.
+func withToolTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= toolTimeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, toolTimeout)
+}
 
 // FallbackOffsetSeconds is used when the duration is unknown or too short.
 const FallbackOffsetSeconds = 10.0
@@ -93,14 +105,19 @@ type FFmpegGenerator struct {
 }
 
 // Duration returns the video duration in seconds via ffprobe.
-func (g *FFmpegGenerator) Duration(ctx context.Context, video string) (float64, error) {
+func (g *FFmpegGenerator) Duration(parent context.Context, video string) (float64, error) {
+	ctx, cancel := withToolTimeout(parent)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, g.Tools.FFprobe, "-v", "error", "-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1", video)
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
+		if parent.Err() != nil {
+			return 0, parent.Err()
+		}
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return 0, fmt.Errorf("ffprobe timed out after %s", toolTimeout)
 		}
 		return 0, fmt.Errorf("ffprobe: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
@@ -110,7 +127,7 @@ func (g *FFmpegGenerator) Duration(ctx context.Context, video string) (float64, 
 func parseDuration(s string) (float64, error) {
 	s = strings.TrimSpace(s)
 	d, err := strconv.ParseFloat(s, 64)
-	if err != nil || d != d || d < 0 {
+	if err != nil || math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
 		return 0, fmt.Errorf("unreadable duration %q", s)
 	}
 	return d, nil
@@ -192,7 +209,9 @@ func (g *FFmpegGenerator) ExtractBytes(ctx context.Context, video string, ts flo
 // PreviewFrame returns a compact JPEG (320px wide) of the frame at ts seconds.
 // It uses fast input seeking and a temp file in the system temp directory
 // (never next to the media, which may be read-only).
-func (g *FFmpegGenerator) PreviewFrame(ctx context.Context, video string, ts float64) ([]byte, error) {
+func (g *FFmpegGenerator) PreviewFrame(parent context.Context, video string, ts float64) ([]byte, error) {
+	ctx, cancel := withToolTimeout(parent)
+	defer cancel()
 	tmp, err := os.CreateTemp("", "silo-preview-*.jpg")
 	if err != nil {
 		return nil, err
@@ -202,14 +221,17 @@ func (g *FFmpegGenerator) PreviewFrame(ctx context.Context, video string, ts flo
 	defer os.Remove(tmpPath)
 
 	cmd := exec.CommandContext(ctx, g.Tools.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video,
-		"-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-f", "image2", "-y", tmpPath)
+		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video, "-map", "0:V:0",
+		"-frames:v", "1", "-vf", "scale=trunc(iw*sar/2)*2:ih,setsar=1,scale=320:-2", "-q:v", "5", "-f", "image2", "-y", tmpPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("ffmpeg timed out after %s", toolTimeout)
 		}
 		return nil, fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
@@ -223,7 +245,9 @@ func (g *FFmpegGenerator) PreviewFrame(ctx context.Context, video string, ts flo
 	return data, nil
 }
 
-func (g *FFmpegGenerator) extract(ctx context.Context, video, dest string, ts float64) error {
+func (g *FFmpegGenerator) extract(parent context.Context, video, dest string, ts float64) error {
+	ctx, cancel := withToolTimeout(parent)
+	defer cancel()
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".thumb-*"+filepath.Ext(dest))
 	if err != nil {
 		return err
@@ -233,14 +257,17 @@ func (g *FFmpegGenerator) extract(ctx context.Context, video, dest string, ts fl
 	defer os.Remove(tmpPath) // no-op after a successful rename
 
 	cmd := exec.CommandContext(ctx, g.Tools.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video,
-		"-frames:v", "1", "-q:v", "2", "-y", tmpPath)
+		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video, "-map", "0:V:0",
+		"-frames:v", "1", "-vf", "scale=trunc(iw*sar/2)*2:ih,setsar=1", "-q:v", "2", "-y", tmpPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
+		if parent.Err() != nil {
+			return parent.Err()
+		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return fmt.Errorf("ffmpeg timed out after %s", toolTimeout)
 		}
 		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}

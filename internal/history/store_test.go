@@ -98,3 +98,24 @@ func TestConcurrentRecords(t *testing.T) {
 }
 
 func writeFile(path, s string) error { return os.WriteFile(path, []byte(s), 0o644) }
+
+func TestCorruptFileIsBackedUp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.json")
+	if err := writeFile(path, "{not json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil {
+		t.Fatal("want an error for corrupt json")
+	}
+	matches, _ := filepath.Glob(path + ".corrupt-*")
+	if len(matches) != 1 {
+		t.Fatalf("backup files: %v", matches)
+	}
+	if b, _ := os.ReadFile(matches[0]); string(b) != "{not json" {
+		t.Errorf("backup content %q", b)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("corrupt original should have been moved aside")
+	}
+}

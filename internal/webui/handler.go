@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -84,7 +85,8 @@ type Handler struct {
 	clientKey string
 
 	cacheMu sync.Mutex
-	cur     *episodeLoad
+	cur     *episodeLoad // last good (or first, still running) crawl
+	next    *episodeLoad // refresh crawl running while cur stays served
 
 	pathMu sync.Mutex
 	paths  map[string]string
@@ -134,27 +136,25 @@ func loadKey(cfg thumb.Config) string {
 	return cfg.SiloOrigin + "\n" + cfg.APIKey + "\n" + strings.Join(cfg.LibraryFilter, "\n")
 }
 
-// ensureLoad returns the current crawl for cfg, starting one when there is
-// none, the cache is stale, or refresh is set. A failed crawl is handed out
-// once and then forgotten so the next call retries.
-func (h *Handler) ensureLoad(cfg thumb.Config, refresh bool) *episodeLoad {
-	key := loadKey(cfg)
-	ttl := h.cacheTTL()
-	h.cacheMu.Lock()
-	defer h.cacheMu.Unlock()
-	if l := h.cur; l != nil && l.key == key {
-		switch {
-		case !l.finished():
-			return l // a refresh while a crawl runs just shares it
-		case l.err != nil:
-			h.cur = nil
-			return l
-		case !refresh && ttl > 0 && time.Since(l.at) < ttl:
-			return l
-		}
+// promoteLocked swaps in a finished refresh crawl (cacheMu held). A failed
+// refresh is dropped and the previous episodes stay; the failure still counts
+// as a cache check so it is not retried on every request.
+func (h *Handler) promoteLocked() {
+	n := h.next
+	if n == nil || !n.finished() {
+		return
 	}
+	h.next = nil
+	if n.err == nil {
+		h.cur = n
+	} else if h.cur != nil {
+		slog.Warn("episode refresh failed; keeping the previous list", "error", n.err)
+		h.cur.at = time.Now()
+	}
+}
+
+func (h *Handler) startLoad(cfg thumb.Config, key string) *episodeLoad {
 	l := &episodeLoad{key: key, ready: make(chan struct{})}
-	h.cur = l
 	client := h.siloClient(cfg)
 	go func() {
 		defer close(l.ready)
@@ -195,11 +195,46 @@ func (h *Handler) ensureLoad(cfg thumb.Config, refresh bool) *episodeLoad {
 	return l
 }
 
+// ensureLoad returns the crawl to serve for cfg, plus a refresh crawl that is
+// still running (nil when none). A stale or refreshed cache keeps serving the
+// last finished crawl until the new one completes and is swapped in. A failed
+// first crawl is handed out once and then forgotten so the next call retries.
+func (h *Handler) ensureLoad(cfg thumb.Config, refresh bool) (cur, pending *episodeLoad) {
+	key := loadKey(cfg)
+	ttl := h.cacheTTL()
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.cur != nil && h.cur.key != key {
+		h.cur, h.next = nil, nil // settings changed: start over
+	}
+	h.promoteLocked()
+	l := h.cur
+	switch {
+	case l == nil:
+		h.cur = h.startLoad(cfg, key)
+		return h.cur, nil
+	case !l.finished():
+		return l, nil // first crawl still running: share it
+	case l.err != nil:
+		h.cur = nil
+		return l, nil
+	}
+	if h.next != nil {
+		return l, h.next
+	}
+	if refresh || ttl <= 0 || time.Since(l.at) >= ttl {
+		h.next = h.startLoad(cfg, key)
+		return l, h.next
+	}
+	return l, nil
+}
+
 // markHasStill flips the cached episode after a successful upload so the list
 // stays accurate without re-crawling Silo.
 func (h *Handler) markHasStill(contentID string) {
 	h.cacheMu.Lock()
 	defer h.cacheMu.Unlock()
+	h.promoteLocked()
 	if l := h.cur; l != nil && l.finished() && l.err == nil {
 		if ep := l.byID[contentID]; ep != nil {
 			ep.HasEpisodeStill = true
@@ -210,6 +245,7 @@ func (h *Handler) markHasStill(contentID string) {
 func (h *Handler) episodeMeta(contentID string) (silo.Episode, bool) {
 	h.cacheMu.Lock()
 	defer h.cacheMu.Unlock()
+	h.promoteLocked()
 	if l := h.cur; l != nil && l.finished() && l.err == nil {
 		if ep := l.byID[contentID]; ep != nil {
 			return *ep, true
@@ -365,12 +401,16 @@ type episodesResponse struct {
 	Warnings      int          `json:"warnings,omitempty"`
 	SkippedErrors []string     `json:"skipped_errors,omitempty"`
 	Message       string       `json:"message,omitempty"`
+	Refreshing    bool         `json:"refreshing,omitempty"`
 }
 
 func (h *Handler) historyStore() *history.Store {
 	h.histOnce.Do(func() {
 		if h.History == nil {
-			h.History, _ = history.Open(history.DefaultPath())
+			var err error
+			if h.History, err = history.Open(history.DefaultPath()); err != nil {
+				slog.Warn("could not read update history", "error", err)
+			}
 		}
 	})
 	return h.History
@@ -383,7 +423,11 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 			Message: "Set your Silo API key in Missing Media plugin settings to load episodes."})
 	}
 	refresh := queryValue(req, "refresh")
-	l := h.ensureLoad(cfg, refresh == "1" || strings.EqualFold(refresh, "true"))
+	l, pending := h.ensureLoad(cfg, refresh == "1" || strings.EqualFold(refresh, "true"))
+	waitOn := l
+	if pending != nil {
+		waitOn = pending
+	}
 	wait := h.ListWait
 	if wait <= 0 {
 		wait = defaultListWait
@@ -394,10 +438,21 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
-	case <-l.ready:
+	case <-waitOn.ready:
 	case <-timer.C:
 	case <-ctx.Done():
 		return jsonResp(http.StatusRequestTimeout, apiError{"request cancelled"})
+	}
+	refreshing := false
+	progress := ""
+	if pending != nil {
+		switch {
+		case !pending.finished():
+			refreshing = true // keep showing the previous episodes meanwhile
+			progress = fmt.Sprintf("%d/%d series", pending.done.Load(), pending.total.Load())
+		case pending.err == nil:
+			l = pending
+		}
 	}
 	if !l.finished() {
 		return jsonResp(http.StatusOK, episodesResponse{Episodes: []apiEpisode{}, Configured: true, Loading: true,
@@ -455,7 +510,8 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 			return ta.After(tb)
 		})
 	}
-	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs})
+	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs,
+		Refreshing: refreshing, Progress: progress})
 }
 
 // validContentID rejects ids that could not be a Silo content id.
@@ -776,7 +832,9 @@ func (h *Handler) save(ctx context.Context, body []byte) *pluginv1.HandleHTTPRes
 	if ep, ok := h.episodeMeta(req.ContentID); ok {
 		entry.SeriesContentID, entry.SeriesTitle, entry.Label, entry.Title = ep.SeriesID, ep.SeriesTitle, ep.Label(), ep.Title
 	}
-	_ = h.historyStore().Record(entry)
+	if herr := h.historyStore().Record(entry); herr != nil {
+		slog.Warn("could not record history", "content_id", req.ContentID, "error", herr)
+	}
 	return jsonResp(http.StatusOK, saveResponse{OK: true, ContentID: req.ContentID, Timestamp: *req.Timestamp, ImageURL: applied.ImageURL})
 }
 

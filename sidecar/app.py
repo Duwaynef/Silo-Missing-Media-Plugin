@@ -11,10 +11,12 @@ import base64
 import io
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from huggingface_hub import hf_hub_download
 from PIL import Image
 from pydantic import BaseModel
@@ -59,7 +61,7 @@ def token_id(tok, text: str, fallback: int) -> int:
     return int(value) if value is not None else fallback
 
 
-def load_models():
+def load_models_once():
     try:
         os.makedirs(MODEL_DIR, exist_ok=True)
         paths = {
@@ -77,8 +79,19 @@ def load_models():
         State.pad_id = State.eos_id
         State.tokenizer = tok
         State.ready = True
+        State.error = None
+        return True
     except Exception as exc:  # noqa: BLE001 - surfaced through /health
         State.error = f"{type(exc).__name__}: {exc}"
+        return False
+
+
+def load_models(max_delay: float = 300.0, sleep=time.sleep):
+    """Load the models, retrying with exponential backoff until they load."""
+    delay = 5.0
+    while not load_models_once():
+        sleep(delay)
+        delay = min(delay * 2, max_delay)
 
 
 @asynccontextmanager
@@ -178,7 +191,10 @@ def embed_images(images: list[str]) -> np.ndarray:
 
 @app.get("/health")
 def health():
-    return {"ok": True, "ready": State.ready, "model": MODEL_ID, "error": State.error}
+    body = {"ok": State.error is None, "ready": State.ready, "model": MODEL_ID, "error": State.error}
+    if State.error is not None and not State.ready:
+        return JSONResponse(status_code=503, content=body)
+    return body
 
 
 @app.post("/rank")

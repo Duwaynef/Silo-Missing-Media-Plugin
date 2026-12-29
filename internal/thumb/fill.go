@@ -12,6 +12,9 @@ import (
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 )
 
+// episodeTimeout bounds the work (frame picking and upload) for one episode.
+const episodeTimeout = 3 * time.Minute
+
 // Stats summarises a run.
 type Stats struct {
 	Libraries int
@@ -22,6 +25,7 @@ type Stats struct {
 	WouldMake int // dry-run
 	Failed    int
 	Unripped  int  // episodes with no local file, skipped
+	Attempted int  // episodes tried this run (success or failure); counts toward max_per_run
 	Limited   bool // stopped because max_per_run was reached
 }
 
@@ -79,10 +83,11 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			st.HadStill++
 			continue
 		}
-		if f.Config.MaxPerRun > 0 && st.Uploaded+st.WouldMake >= f.Config.MaxPerRun {
+		if f.Config.MaxPerRun > 0 && st.Attempted >= f.Config.MaxPerRun {
 			st.Limited = true
 			break
 		}
+		st.Attempted++
 		name := ep.SeriesTitle + " " + ep.Label() + " " + ep.Title
 		path, err := f.Silo.ResolveFilePath(ctx, ep)
 		if err != nil {
@@ -106,11 +111,13 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			log.Warn("video file not readable by the plugin", "episode", name, "file", path, "error", err)
 			continue
 		}
+		epCtx, cancel := context.WithTimeout(ctx, episodeTimeout)
 		prefer := f.Config.PreferAnimation && f.Config.ClipEndpoint != "" && silo.IsAnimatedSeries(ep.SeriesGenres)
-		fr, err := f.Frames.BestFrame(ctx, path, ClipQuery(ep.SeriesTitle, ep.Title), prefer)
+		fr, err := f.Frames.BestFrame(epCtx, path, ClipQuery(ep.SeriesTitle, ep.Title), prefer)
 		if err == nil {
-			_, err = f.Silo.UploadStill(ctx, ep.ContentID, fr.JPEG)
+			_, err = f.Silo.UploadStill(epCtx, ep.ContentID, fr.JPEG)
 		}
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return st, ctx.Err()

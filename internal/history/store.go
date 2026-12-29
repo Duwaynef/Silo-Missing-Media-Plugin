@@ -4,6 +4,8 @@ package history
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,7 +60,8 @@ func DefaultPath() string {
 }
 
 // Open loads the store at path (a missing file is an empty store). A corrupt
-// file yields an empty store plus the error; it is overwritten on next Record.
+// file is renamed to history.json.corrupt-<unix> and an empty store is
+// returned together with the error.
 func Open(path string) (*Store, error) {
 	s := &Store{path: path, m: map[string]Entry{}}
 	data, err := os.ReadFile(path)
@@ -70,6 +73,12 @@ func Open(path string) (*Store, error) {
 	}
 	var list []Entry
 	if err := json.Unmarshal(data, &list); err != nil {
+		backup := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, backup); rerr != nil {
+			slog.Warn("history file is corrupt and could not be backed up", "path", path, "error", rerr)
+		} else {
+			slog.Warn("history file is corrupt; moved aside and starting fresh", "path", path, "backup", backup)
+		}
 		return s, err
 	}
 	for _, e := range list {
@@ -158,6 +167,11 @@ func (s *Store) saveLocked() error {
 	}
 	name := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(name)
 		return err

@@ -3,6 +3,7 @@ package thumb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -185,5 +186,30 @@ func TestClipQueryDedupesSeries(t *testing.T) {
 	}
 	if got := ClipQuery("Show", "Canoe"); got != "Show Canoe" {
 		t.Errorf("got %q", got)
+	}
+}
+
+type failFramer struct{ calls int }
+
+func (f *failFramer) BestFrame(context.Context, string, string, bool) (Frame, error) {
+	f.calls++
+	return Frame{}, errors.New("broken file")
+}
+
+func TestMaxPerRunCountsFailures(t *testing.T) {
+	dir := t.TempDir()
+	v2, v3 := filepath.Join(dir, "two.mkv"), filepath.Join(dir, "three.mkv")
+	touch(t, v2)
+	touch(t, v3)
+	_, c := startFake(t, map[string]string{"e2": v2, "e3": v3})
+	cfg := DefaultConfig()
+	cfg.MaxPerRun = 1
+	ff := &failFramer{}
+	st, err := (&Filler{Config: cfg, Silo: c, Frames: ff, Log: quiet()}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ff.calls != 1 || st.Failed != 1 || st.Uploaded != 0 || !st.Limited || st.Attempted != 1 {
+		t.Errorf("failures must count toward max_per_run: calls=%d %+v", ff.calls, st)
 	}
 }

@@ -23,7 +23,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.5.1"
+var version = "0.6.0"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -33,11 +33,18 @@ type server struct {
 	mu  sync.RWMutex
 	cfg thumb.Config
 	web *webui.Handler
+	// hist is the one history store shared by the scheduled task and the web UI.
+	hist *history.Store
 }
 
 func newServer() *server {
 	s := &server{cfg: thumb.DefaultConfig()}
-	s.web = &webui.Handler{Config: s.config}
+	hist, err := history.Open(history.DefaultPath())
+	if err != nil {
+		slog.Warn("could not read update history", "error", err)
+	}
+	s.hist = hist
+	s.web = &webui.Handler{Config: s.config, History: s.hist}
 	return s
 }
 
@@ -50,7 +57,7 @@ func (s *server) config() thumb.Config {
 // Handle serves the admin UI and API routes (http_routes.v1).
 func (s *server) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*pluginv1.HandleHTTPResponse, error) {
 	if s.web == nil {
-		s.web = &webui.Handler{Config: s.config}
+		s.web = &webui.Handler{Config: s.config, History: s.hist}
 	}
 	return s.web.Handle(ctx, req), nil
 }
@@ -80,11 +87,7 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 	if cfg.APIKey == "" {
 		return nil, errors.New("no Silo API key configured; create an admin API key in Silo and set it in the plugin's Silo API settings")
 	}
-	hist, herr := history.Open(history.DefaultPath())
-	if herr != nil {
-		log.Warn("could not read update history", "error", herr)
-	}
-	filler := &thumb.Filler{Config: cfg, Silo: silo.New(cfg.SiloOrigin, cfg.APIKey), Log: log, History: hist}
+	filler := &thumb.Filler{Config: cfg, Silo: silo.New(cfg.SiloOrigin, cfg.APIKey), Log: log, History: s.hist}
 	if !cfg.DryRun {
 		tools, err := thumb.ResolveTools(cfg.FFmpegPath, cfg.FFprobePath)
 		if err != nil {

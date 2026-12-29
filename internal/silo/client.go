@@ -73,9 +73,10 @@ type Client struct {
 	APIKey string
 	HTTP   *http.Client
 
-	mu      sync.Mutex
-	profile string
-	files   map[string]*seriesFiles
+	mu              sync.Mutex
+	profile         string
+	profileResolved bool
+	files           map[string]*seriesFiles
 }
 
 // seriesFiles is the cached file list of one series.
@@ -259,14 +260,15 @@ func (c *Client) base() (string, error) {
 	return o, nil
 }
 
-// do sends a request and returns the body of a 2xx answer. Body-less (GET)
-// requests are retried up to maxRetries times on 429/502/503/504, honoring
-// Retry-After (up to 8s) or backing off 250ms, 750ms, 1.5s, 3s.
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, contentType string, profile bool) ([]byte, error) {
+// do sends a request and returns the body of a 2xx answer. Requests are
+// retried up to maxRetries times on 429/502/503/504, honoring Retry-After (up
+// to 8s) or backing off 250ms, 750ms, 1.5s, 3s. The body is a byte slice so
+// every attempt sends a fresh reader.
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, profile bool) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		data, retryAfter, err := c.doOnce(ctx, method, path, query, body, contentType, profile)
 		var ae *APIError
-		if err == nil || body != nil || attempt >= maxRetries || !errors.As(err, &ae) || !retryable(ae.Status) {
+		if err == nil || attempt >= maxRetries || !errors.As(err, &ae) || !retryable(ae.Status) {
 			return data, err
 		}
 		wait := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 1500 * time.Millisecond, 3000 * time.Millisecond}[attempt]
@@ -293,7 +295,7 @@ func parseRetryAfter(v string) time.Duration {
 	return 0
 }
 
-func (c *Client) doOnce(ctx context.Context, method, path string, query url.Values, body io.Reader, contentType string, profile bool) ([]byte, time.Duration, error) {
+func (c *Client) doOnce(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, profile bool) ([]byte, time.Duration, error) {
 	if strings.TrimSpace(c.APIKey) == "" {
 		return nil, 0, errors.New("no Silo API key configured")
 	}
@@ -305,7 +307,11 @@ func (c *Client) doOnce(ctx context.Context, method, path string, query url.Valu
 	if len(query) > 0 {
 		full += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, full, body)
+	var rdr io.Reader
+	if body != nil {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, full, rdr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -375,9 +381,9 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, pro
 // account's primary profile from GET /api/v2/profiles.
 func (c *Client) profileID(ctx context.Context) (string, error) {
 	c.mu.Lock()
-	id := c.profile
+	id, resolved := c.profile, c.profileResolved
 	c.mu.Unlock()
-	if id != "" {
+	if resolved {
 		return id, nil
 	}
 	var out struct {
@@ -399,7 +405,7 @@ func (c *Client) profileID(ctx context.Context) (string, error) {
 		id = out.Items[0].ID
 	}
 	c.mu.Lock()
-	c.profile = id
+	c.profile, c.profileResolved = id, true
 	c.mu.Unlock()
 	return id, nil
 }
@@ -464,22 +470,37 @@ func (c *Client) ListSeries(ctx context.Context, libraryID string) ([]Series, er
 
 // ListSeasons lists the seasons of a series.
 func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, error) {
-	var out struct {
-		Items []struct {
-			ContentID    string   `json:"content_id"`
-			SeasonNumber flexInt  `json:"season_number"`
-			Title        string   `json:"title"`
-			EpisodeCount flexInt  `json:"episode_count"`
-			IsSpecials   flexBool `json:"is_specials"`
-		} `json:"items"`
+	var seasons []Season
+	cursor := ""
+	for range maxPages {
+		var out struct {
+			Items []struct {
+				ContentID    string   `json:"content_id"`
+				SeasonNumber flexInt  `json:"season_number"`
+				Title        string   `json:"title"`
+				EpisodeCount flexInt  `json:"episode_count"`
+				IsSpecials   flexBool `json:"is_specials"`
+			} `json:"items"`
+			Page *pageInfo `json:"page"`
+		}
+		q := url.Values{"limit": {strconv.Itoa(pageLimit)}}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		if err := c.getJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", q, true, &out); err != nil {
+			return nil, err
+		}
+		for _, it := range out.Items {
+			seasons = append(seasons, Season{ContentID: it.ContentID, SeasonNumber: int(it.SeasonNumber), Title: it.Title,
+				EpisodeCount: int(it.EpisodeCount), IsSpecials: bool(it.IsSpecials)})
+		}
+		if out.Page == nil || !out.Page.HasMore || out.Page.NextCursor == "" || out.Page.NextCursor == cursor {
+			break
+		}
+		cursor = out.Page.NextCursor
 	}
-	if err := c.getJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", nil, true, &out); err != nil {
-		return nil, err
-	}
-	seasons := make([]Season, 0, len(out.Items))
-	for _, it := range out.Items {
-		seasons = append(seasons, Season{ContentID: it.ContentID, SeasonNumber: int(it.SeasonNumber), Title: it.Title,
-			EpisodeCount: int(it.EpisodeCount), IsSpecials: bool(it.IsSpecials)})
+	if seasons == nil {
+		seasons = []Season{}
 	}
 	return seasons, nil
 }
@@ -489,7 +510,29 @@ func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, er
 // is false when series artwork stands in, and absent when provenance is unknown
 // (an absent flag with a URL counts as a still).
 func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum int) ([]Episode, error) {
+	var eps []Episode
+	cursor := ""
+	for range maxPages {
+		page, next, err := c.listEpisodesPage(ctx, seriesID, seasonNum, cursor)
+		if err != nil {
+			return nil, err
+		}
+		eps = append(eps, page...)
+		if next == "" || next == cursor {
+			break
+		}
+		cursor = next
+	}
+	if eps == nil {
+		eps = []Episode{}
+	}
+	return eps, nil
+}
+
+// listEpisodesPage reads one page and returns the next cursor ("" when done).
+func (c *Client) listEpisodesPage(ctx context.Context, seriesID string, seasonNum int, cursor string) ([]Episode, string, error) {
 	var out struct {
+		Page  *pageInfo `json:"page"`
 		Items []struct {
 			ContentID     string  `json:"content_id"`
 			SeasonNumber  flexInt `json:"season_number"`
@@ -505,8 +548,12 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum in
 		} `json:"items"`
 	}
 	path := "/api/v2/catalog/series/" + url.PathEscape(seriesID) + "/seasons/" + strconv.Itoa(seasonNum) + "/episodes"
-	if err := c.getJSON(ctx, path, nil, true, &out); err != nil {
-		return nil, err
+	q := url.Values{"limit": {strconv.Itoa(pageLimit)}}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	if err := c.getJSON(ctx, path, q, true, &out); err != nil {
+		return nil, "", err
 	}
 	eps := make([]Episode, 0, len(out.Items))
 	for _, it := range out.Items {
@@ -528,7 +575,11 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum in
 			HasEpisodeStill: it.StillURL != "" && (it.IsEpStill == nil || bool(*it.IsEpStill)),
 		})
 	}
-	return eps, nil
+	next := ""
+	if out.Page != nil && out.Page.HasMore {
+		next = out.Page.NextCursor
+	}
+	return eps, next, nil
 }
 
 // Crawl is the result of ListAllEpisodes.
@@ -563,6 +614,9 @@ func (c *Client) ListAllEpisodes(ctx context.Context, filter []string, progress 
 	c.mu.Lock()
 	c.files = nil
 	c.mu.Unlock()
+	parent := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	res := Crawl{Libraries: len(libs), Series: len(jobs)}
 	results := make([][]Episode, len(jobs))
 	var errs []error
@@ -579,13 +633,17 @@ func (c *Client) ListAllEpisodes(ctx context.Context, filter []string, progress 
 				eps, err := c.seriesEpisodes(ctx, jobs[i].s, jobs[i].lib.ID)
 				mu.Lock()
 				if err != nil {
-					if ctx.Err() != nil {
-						fatal = ctx.Err()
-					} else {
-						var ae *APIError
-						if errors.As(err, &ae) && (ae.Status == 401 || ae.Status == 403) && fatal == nil {
+					var ae *APIError
+					if errors.As(err, &ae) && (ae.Status == 401 || ae.Status == 403) {
+						if fatal == nil {
 							fatal = err
 						}
+						cancel() // bad credentials: stop the whole crawl now
+					} else if ctx.Err() != nil {
+						if fatal == nil {
+							fatal = ctx.Err()
+						}
+					} else {
 						slog.Warn("could not read series", "series_id", jobs[i].s.ContentID, "series_title", jobs[i].s.Title, "err", err)
 						errs = append(errs, fmt.Errorf("%s: %w", jobs[i].s.Title, err))
 					}
@@ -613,7 +671,7 @@ loop:
 	if fatal != nil {
 		return res, errs, fatal
 	}
-	if err := ctx.Err(); err != nil {
+	if err := parent.Err(); err != nil {
 		return res, errs, err
 	}
 	for _, eps := range results {
@@ -687,7 +745,7 @@ func (c *Client) UploadStill(ctx context.Context, contentID string, jpeg []byte)
 	if err := w.Close(); err != nil {
 		return Applied{}, err
 	}
-	data, err := c.do(ctx, http.MethodPost, "/api/v2/admin/items/"+url.PathEscape(contentID)+"/images/upload", nil, &buf, w.FormDataContentType(), true)
+	data, err := c.do(ctx, http.MethodPost, "/api/v2/admin/items/"+url.PathEscape(contentID)+"/images/upload", nil, buf.Bytes(), w.FormDataContentType(), true)
 	if err != nil {
 		return Applied{}, err
 	}
@@ -756,34 +814,51 @@ func (c *Client) loadSeriesFiles(ctx context.Context, seriesID string) (*seriesF
 	return sf, nil
 }
 
-// ResolveFilePath finds the local file of an episode through its parent
-// series: by file_id first, then by season and episode number (or range).
-// Only when the series list has no match does it ask for the episode's own
-// files.
+// ResolveFilePath finds the local file of an episode, safest match first:
+// the episode's file_id in its parent series' file list, then the episode's
+// own files, and only then season and episode number (or range). The number
+// match is skipped when the season is 0/unknown so a missing season number
+// can never pick another episode's file.
 func (c *Client) ResolveFilePath(ctx context.Context, ep Episode) (string, error) {
+	var sf *seriesFiles
 	if ep.SeriesID != "" {
-		sf, err := c.loadSeriesFiles(ctx, ep.SeriesID)
+		var err error
+		sf, err = c.loadSeriesFiles(ctx, ep.SeriesID)
 		if err != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		if err != nil {
 			slog.Warn("could not list series files; falling back to the episode's own files", "series_id", ep.SeriesID, "err", err)
-		} else {
-			for _, f := range ep.Files {
-				if p := sf.byID[f.FileID]; p != "" && f.FileID != "" {
-					return p, nil
-				}
+			sf = nil
+		}
+	}
+	if sf != nil {
+		for _, f := range ep.Files {
+			if f.FileID == "" {
+				continue
 			}
-			for _, f := range sf.list {
-				last := f.last
-				if last < f.first {
-					last = f.first
-				}
-				if f.season == ep.SeasonNumber && ep.EpisodeNumber >= f.first && ep.EpisodeNumber <= last {
-					return f.path, nil
-				}
+			if p := sf.byID[f.FileID]; p != "" {
+				return p, nil
 			}
 		}
 	}
-	return c.GetItemFilePath(ctx, ep.ContentID)
+	p, err := c.GetItemFilePath(ctx, ep.ContentID)
+	if err == nil {
+		return p, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if sf != nil && ep.SeasonNumber != 0 {
+		for _, f := range sf.list {
+			last := f.last
+			if last < f.first {
+				last = f.first
+			}
+			if f.season != 0 && f.season == ep.SeasonNumber && ep.EpisodeNumber >= f.first && ep.EpisodeNumber <= last {
+				return f.path, nil
+			}
+		}
+	}
+	return "", err
 }

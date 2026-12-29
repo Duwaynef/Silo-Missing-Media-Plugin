@@ -135,7 +135,7 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.5.1" {
+	if version != "0.6.0" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{
@@ -178,5 +178,13 @@ func TestMatchesTaskID(t *testing.T) {
 	}
 	if matchesTaskID("plugin:8:other", taskID) {
 		t.Error("plugin:8:other should be rejected")
+	}
+}
+
+func TestServerSharesOneHistoryStore(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	s := newServer()
+	if s.hist == nil || s.web == nil || s.web.History != s.hist {
+		t.Fatalf("web handler and scheduled task must share one history store: %p %p", s.hist, s.web.History)
 	}
 }

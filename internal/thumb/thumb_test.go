@@ -68,7 +68,7 @@ func TestParseDuration(t *testing.T) {
 	if d, err := parseDuration(" 1234.5\n"); err != nil || d != 1234.5 {
 		t.Errorf("got %v %v", d, err)
 	}
-	for _, bad := range []string{"", "N/A", "-3", "NaN"} {
+	for _, bad := range []string{"", "N/A", "-3", "NaN", "Inf", "+Inf", "-Inf", "infinity"} {
 		if _, err := parseDuration(bad); err == nil {
 			t.Errorf("%q should fail", bad)
 		}
@@ -145,7 +145,7 @@ echo jpegdata > "$out"`)
 		t.Errorf("dest content %q", b)
 	}
 	args, _ := os.ReadFile(filepath.Join(dir, "args.txt"))
-	want := "-nostdin -hide_banner -loglevel error -ss 200.000 -i " + video + " -frames:v 1 -q:v 2 -y "
+	want := "-nostdin -hide_banner -loglevel error -ss 200.000 -i " + video + " -map 0:V:0 -frames:v 1 -vf scale=trunc(iw*sar/2)*2:ih,setsar=1 -q:v 2 -y "
 	if got := string(args); len(got) < len(want) || got[:len(want)] != want {
 		t.Errorf("args = %q", got)
 	}
