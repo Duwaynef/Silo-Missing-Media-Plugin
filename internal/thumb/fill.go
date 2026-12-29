@@ -43,7 +43,11 @@ type Filler struct {
 
 // ClipQuery is the CLIP text for an episode.
 func ClipQuery(seriesTitle, episodeTitle string) string {
-	return strings.TrimSpace(seriesTitle + " " + episodeTitle)
+	s, e := strings.TrimSpace(seriesTitle), strings.TrimSpace(episodeTitle)
+	if s == "" || strings.Contains(strings.ToLower(e), strings.ToLower(s)) {
+		return e
+	}
+	return strings.TrimSpace(s + " " + e)
 }
 
 // Run processes every TV library. It returns ctx.Err() if cancelled.

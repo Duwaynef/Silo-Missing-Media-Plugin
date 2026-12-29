@@ -227,9 +227,11 @@ async function roll() {
         const r = await post("/api/rank", {query: p.clip_query, images: ok.map(t => t.data.image_data_url), prefer_animation: !!p.prefer_animation}, ac.signal);
         if (stale()) return;
         if (r.clip_used && r.scores && r.scores.length === ok.length) {
+          const order = r.scores.map((s, i) => i).sort((a, b) => r.scores[b] - r.scores[a]);
+          const rankOf = []; order.forEach((idx, pos) => { rankOf[idx] = pos + 1; });
           ok.forEach((t, i) => {
             t.score = r.scores[i];
-            const sc = document.createElement("span"); sc.className = "sc"; sc.textContent = Math.round(t.score * 100) + "% match"; sc.title = "CLIP similarity " + t.score.toFixed(3);
+            const sc = document.createElement("span"); sc.className = "sc"; sc.textContent = "#" + rankOf[i] + " · " + t.score.toFixed(2); sc.title = "Rank " + rankOf[i] + " of " + ok.length + " by CLIP cosine similarity " + t.score.toFixed(3) + ". Raw CLIP similarity typically ranges 0.15–0.35, so 0.27 is a strong match.";
             t.btn.append(sc);
           });
           const styled = p.prefer_animation && r.is_animated && r.is_animated.length === ok.length;

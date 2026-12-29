@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
@@ -22,7 +23,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.5.0"
+var version = "0.5.1"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -62,8 +63,13 @@ func (s *server) configure(_ context.Context, entries []*pluginv1.ConfigEntry) e
 	return nil
 }
 
+// matchesTaskID accepts the bare task ID and Silo's "plugin:<id>:<task>" form.
+func matchesTaskID(got, want string) bool {
+	return got == want || strings.HasSuffix(got, ":"+want)
+}
+
 func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest) (*pluginv1.RunScheduledTaskResponse, error) {
-	if key := req.GetTaskKey(); key != "" && key != taskID {
+	if key := req.GetTaskKey(); key != "" && !matchesTaskID(key, taskID) {
 		return nil, fmt.Errorf("unknown task %q", key)
 	}
 	s.mu.RLock()

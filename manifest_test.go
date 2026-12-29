@@ -135,7 +135,7 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.5.0" {
+	if version != "0.5.1" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{
@@ -167,5 +167,16 @@ func TestHTTPRoutes(t *testing.T) {
 	}
 	if err := manifest.Validate(m); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMatchesTaskID(t *testing.T) {
+	for _, ok := range []string{"fill-missing-episode-thumbs", "plugin:8:fill-missing-episode-thumbs"} {
+		if !matchesTaskID(ok, taskID) {
+			t.Errorf("%q should match", ok)
+		}
+	}
+	if matchesTaskID("plugin:8:other", taskID) {
+		t.Error("plugin:8:other should be rejected")
 	}
 }

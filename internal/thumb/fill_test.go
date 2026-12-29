@@ -178,3 +178,12 @@ func TestFillerPreferAnimationAndHistory(t *testing.T) {
 		t.Errorf("no CLIP endpoint: %v", fr.prefer)
 	}
 }
+
+func TestClipQueryDedupesSeries(t *testing.T) {
+	if got := ClipQuery("Arthur", "Arthur vs. the Piano"); got != "Arthur vs. the Piano" {
+		t.Errorf("got %q", got)
+	}
+	if got := ClipQuery("Show", "Canoe"); got != "Show Canoe" {
+		t.Errorf("got %q", got)
+	}
+}
