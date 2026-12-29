@@ -51,6 +51,9 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 .frame:hover{border-color:var(--accent)}.frame.saved{border-color:var(--ok)}
 #status{min-height:20px;margin:6px 0 10px}
 .ok{color:var(--ok)}.err{color:var(--bad)}.muted{color:var(--muted)}
+#cur{margin:0 0 10px}#cur img{display:block;max-width:100%;max-height:360px;border-radius:8px;background:#000}
+#cur .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0;color:var(--muted);font-size:13px}
+#cur .ph{min-height:120px;aspect-ratio:16/9;max-width:480px;display:flex;align-items:center;justify-content:center;background:var(--panel2);border-radius:8px;color:var(--muted)}
 #title{margin:0 0 4px;font-size:15px;word-break:break-all}
 </style>
 </head>
@@ -72,13 +75,22 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 <section class="panel">
   <h2 id="title">Select an episode</h2>
   <p id="path" class="muted"></p>
+  <div id="cur" hidden>
+    <h3 style="margin:0 0 8px;font-size:14px">Current thumbnail</h3>
+    <div id="curimg"></div>
+    <div class="meta" id="curmeta"></div>
+    <button id="upd" class="primary" type="button">Update thumbnail</button>
+  </div>
+  <div id="picker">
   <div class="row">
     <label class="muted" for="gridsel">Grid</label>
     <select id="gridsel"><option value="3">3×3 (9)</option><option value="4">4×4 (16)</option><option value="5">5×5 (25)</option></select>
     <button id="reroll" class="primary" type="button" disabled>New random set</button>
+    <button id="viewcur" type="button" hidden>View current</button>
   </div>
   <div id="status" aria-live="polite"></div>
   <div id="grid" class="g3"></div>
+  </div>
 </section>
 </main>
 <script>
@@ -192,7 +204,58 @@ function renderList() {
   }
   ul.scrollTop = keepTop;
 }
-function select(ep) { current = ep; renderList(); $("title").textContent = epCode(ep) + " · " + (ep.title || "Untitled"); $("path").textContent = ep.series_title; $("reroll").disabled = false; roll(); }
+const safeUrl = u => typeof u === "string" && /^(\/(?!\/)|https?:\/\/)/.test(u);
+const hasCurrent = ep => !!(ep.history || ep.has_still);
+function relTime(iso) {
+  const t = Date.parse(iso); if (isNaN(t)) return "";
+  const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (m < 1) return "just now"; if (m < 60) return m + "m ago";
+  if (m < 1440) return Math.round(m / 60) + "h ago"; return Math.round(m / 1440) + "d ago";
+}
+let curToken = 0;
+function stopPicker() { loadId++; if (aborter) aborter.abort(); aborter = null; }
+function showCurrent(ep) {
+  stopPicker();
+  const my = ++curToken;
+  $("picker").hidden = true; $("cur").hidden = false; setStatus("");
+  const box = $("curimg"); box.replaceChildren();
+  const note = txt => { const d = document.createElement("div"); d.className = "ph"; d.textContent = txt; box.replaceChildren(d); return d; };
+  const viaFrame = async () => {
+    if (!ep.history || ep.history.timestamp == null) { note("No preview available"); return; }
+    note("Loading the picked frame…");
+    try {
+      const f = await post("/api/frame", {content_id: ep.content_id, timestamp: ep.history.timestamp});
+      if (my !== curToken) return;
+      const img = document.createElement("img"); img.src = f.image_data_url; img.alt = "Current thumbnail"; box.replaceChildren(img);
+    } catch (e) { if (my === curToken) note("Preview unavailable: " + e.message); }
+  };
+  if (safeUrl(ep.still_url)) {
+    const img = document.createElement("img"); img.alt = "Current thumbnail";
+    img.onerror = () => { if (my === curToken) viaFrame(); };
+    img.src = ep.still_url; box.append(img);
+  } else viaFrame();
+  const m = $("curmeta"); m.replaceChildren();
+  const h = ep.history;
+  if (h) {
+    const b = document.createElement("span"); b.className = "badge upd"; b.textContent = h.source === "manual" ? "Manual" : "Auto"; m.append(b);
+    const bits = ["Frame " + fmtTime(h.timestamp)];
+    if (h.clip_score > 0) bits.push("CLIP " + h.clip_score.toFixed(2));
+    if (h.updated_at) bits.push(relTime(h.updated_at));
+    const t = document.createElement("span"); t.textContent = bits.join(" · "); m.append(t);
+  } else { const t = document.createElement("span"); t.textContent = "Current episode still in Silo"; m.append(t); }
+}
+function showPicker(ep) {
+  curToken++;
+  $("cur").hidden = true; $("picker").hidden = false;
+  $("viewcur").hidden = !hasCurrent(ep);
+  roll();
+}
+function select(ep) {
+  current = ep; renderList();
+  $("title").textContent = epCode(ep) + " · " + (ep.title || "Untitled"); $("path").textContent = ep.series_title;
+  $("reroll").disabled = false;
+  if (hasCurrent(ep)) showCurrent(ep); else showPicker(ep);
+}
 
 async function roll() {
   if (!current) return;
@@ -289,6 +352,7 @@ async function save(ep, f, btn, tile) {
       btn.classList.add("saved");
     }
     ep.has_still = true;
+    if (d && d.image_url) ep.still_url = d.image_url + (d.image_url.includes("?") ? "&" : "?") + "t=" + Date.now();
     ep.history = {source: "manual", timestamp: f.timestamp, clip_score: (tile && tile.score) || 0, updated_at: new Date().toISOString()};
     if (wasMissing) meta.missing = Math.max(0, meta.missing - 1);
     if (filterMode === "missing") { episodes = episodes.filter(x => x !== ep); meta.total = episodes.length; }
@@ -307,6 +371,8 @@ document.querySelectorAll("#filter button").forEach(b => b.addEventListener("cli
 }));
 $("refresh").addEventListener("click", () => loadList(true));
 $("reroll").addEventListener("click", roll);
+$("upd").addEventListener("click", () => { if (current) showPicker(current); });
+$("viewcur").addEventListener("click", () => { if (current) showCurrent(current); });
 $("gridsel").addEventListener("change", roll);
 loadList(false);
 </script>

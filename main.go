@@ -26,7 +26,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.6.2"
+var version = "0.6.3"
 
 const taskID = "fill-missing-episode-thumbs"
 
