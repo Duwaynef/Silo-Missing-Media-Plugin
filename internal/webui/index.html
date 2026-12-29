@@ -38,6 +38,7 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 .frame{position:relative;border:2px solid transparent;border-radius:6px;overflow:hidden;background:#000;cursor:pointer;padding:0}
 .frame img{display:block;width:100%;height:auto}
 .frame span{position:absolute;left:4px;bottom:4px;background:rgba(0,0,0,.75);color:#fff;font-size:12px;padding:1px 6px;border-radius:4px}
+.frame .sc{left:auto;right:4px;bottom:auto;top:4px;background:rgba(229,160,13,.9);color:#111;font-weight:600}
 .frame:hover{border-color:var(--accent)}.frame.saved{border-color:var(--ok)}
 #status{min-height:20px;margin:6px 0 10px}
 .ok{color:var(--ok)}.err{color:var(--bad)}.muted{color:var(--muted)}
@@ -143,8 +144,11 @@ async function roll() {
       const btn = document.createElement("button"); btn.type = "button"; btn.className = "frame"; btn.title = "Save this frame as the thumbnail";
       const img = document.createElement("img"); img.src = f.image_data_url; img.alt = f.label;
       const lab = document.createElement("span"); lab.textContent = f.label;
-      btn.append(img, lab); btn.onclick = () => save(ep, f, btn); $("grid").append(btn);
+      btn.append(img, lab);
+      if (d.clip_used) { const sc = document.createElement("span"); sc.className = "sc"; sc.textContent = Math.round(f.score * 100) + "% match"; sc.title = "CLIP similarity " + f.score.toFixed(3); btn.append(sc); } btn.onclick = () => save(ep, f, btn); $("grid").append(btn);
     }
+    const note = d.clip_used ? ' Ranked by CLIP for "' + d.clip_query + '".' : (d.clip_error ? " CLIP unavailable (" + d.clip_error + "); sorted by image quality." : "");
+    if (note) { setStatus((d.partial ? "Slow storage: showing " + d.frames.length + " frames." : "Click a frame to save it.") + note, d.clip_error || d.partial ? "err" : "muted"); return; }
     setStatus(d.partial ? "Slow storage: showing " + d.frames.length + " frames that finished in time. Click New random set for more." : "Click a frame to save it as the thumbnail.", d.partial ? "err" : "muted");
   } catch (e) { if (my === token) setStatus(e.message, "err"); }
   finally { if (my === token) $("reroll").disabled = false; }

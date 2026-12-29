@@ -1,0 +1,158 @@
+"""CPU-only CLIP ranking sidecar for Silo Missing Media.
+
+Uses the int8-quantized ONNX export of CLIP ViT-B/32 (Xenova/clip-vit-base-patch32)
+with onnxruntime: no PyTorch, no CUDA.
+
+POST /rank {"query": "...", "images": ["<base64 or data URL>", ...]}
+  -> {"query": ..., "scores": [...], "ranked_indices": [...]}
+GET /health -> {"ok": true, "ready": bool, "model": ..., "error": ...}
+"""
+import base64
+import io
+import os
+import threading
+from contextlib import asynccontextmanager
+
+import numpy as np
+from fastapi import FastAPI, HTTPException
+from huggingface_hub import hf_hub_download
+from PIL import Image
+from pydantic import BaseModel
+from tokenizers import Tokenizer
+
+import onnxruntime as ort
+
+MODEL_ID = os.environ.get("MODEL_ID", "Xenova/clip-vit-base-patch32")
+MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
+PROMPT_PREFIX = os.environ.get("PROMPT_PREFIX", "a TV show frame showing ")
+MAX_IMAGES = int(os.environ.get("MAX_IMAGES", "64"))
+CONTEXT_LEN = 77
+SIZE = 224
+MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+
+FILES = {
+    "vision": "onnx/vision_model_quantized.onnx",
+    "text": "onnx/text_model_quantized.onnx",
+    "tokenizer": "tokenizer.json",
+}
+
+
+class State:
+    ready = False
+    error = None
+    vision = None
+    text = None
+    tokenizer = None
+    pad_id = 0
+    lock = threading.Lock()
+
+
+def load_models():
+    try:
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        paths = {
+            key: hf_hub_download(MODEL_ID, filename, cache_dir=MODEL_DIR)
+            for key, filename in FILES.items()
+        }
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(os.environ.get("ORT_THREADS", "0"))
+        providers = ["CPUExecutionProvider"]
+        State.vision = ort.InferenceSession(paths["vision"], opts, providers=providers)
+        State.text = ort.InferenceSession(paths["text"], opts, providers=providers)
+        tok = Tokenizer.from_file(paths["tokenizer"])
+        pad = tok.token_to_id("<|endoftext|>")
+        State.pad_id = pad if pad is not None else 0
+        tok.enable_truncation(max_length=CONTEXT_LEN)
+        State.tokenizer = tok
+        State.ready = True
+    except Exception as exc:  # noqa: BLE001 - surfaced through /health
+        State.error = f"{type(exc).__name__}: {exc}"
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    # Load in a thread so /health answers (ready=false) while models download.
+    threading.Thread(target=load_models, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="silo-missing-media-clip", lifespan=lifespan)
+
+
+class RankRequest(BaseModel):
+    query: str
+    images: list[str]
+
+
+def preprocess(b64: str) -> np.ndarray:
+    if b64.startswith("data:"):
+        b64 = b64.split(",", 1)[-1]
+    img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+    w, h = img.size
+    scale = SIZE / min(w, h)
+    img = img.resize((max(SIZE, round(w * scale)), max(SIZE, round(h * scale))), Image.BICUBIC)
+    w, h = img.size
+    left, top = (w - SIZE) // 2, (h - SIZE) // 2
+    img = img.crop((left, top, left + SIZE, top + SIZE))
+    arr = (np.asarray(img, dtype=np.float32) / 255.0 - MEAN) / STD
+    return arr.transpose(2, 0, 1)
+
+
+def l2(x: np.ndarray) -> np.ndarray:
+    return x / np.clip(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12, None)
+
+
+def embed_text(text: str) -> np.ndarray:
+    ids = State.tokenizer.encode(text).ids[:CONTEXT_LEN]
+    ids = ids + [State.pad_id] * (CONTEXT_LEN - len(ids))
+    arr = np.array([ids], dtype=np.int64)
+    inputs = {i.name: arr for i in State.text.get_inputs()}
+    if "attention_mask" in inputs:
+        inputs["attention_mask"] = (np.arange(CONTEXT_LEN)[None, :] < len(State.tokenizer.encode(text).ids)).astype(np.int64)
+    return pick_embedding(State.text, State.text.run(None, inputs), "text_embeds")
+
+
+def pick_embedding(session, outputs, preferred: str) -> np.ndarray:
+    names = [o.name for o in session.get_outputs()]
+    if preferred in names:
+        return outputs[names.index(preferred)]
+    for name, out in zip(names, outputs):
+        if "embed" in name:
+            return out
+    return outputs[0]
+
+
+def embed_images(images: list[str]) -> np.ndarray:
+    batch = np.stack([preprocess(i) for i in images]).astype(np.float32)
+    inputs = {State.vision.get_inputs()[0].name: batch}
+    return pick_embedding(State.vision, State.vision.run(None, inputs), "image_embeds")
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "ready": State.ready, "model": MODEL_ID, "error": State.error}
+
+
+@app.post("/rank")
+def rank(req: RankRequest):
+    if not State.ready:
+        raise HTTPException(status_code=503, detail=State.error or "models are still loading")
+    if not req.images:
+        raise HTTPException(status_code=400, detail="images must not be empty")
+    if len(req.images) > MAX_IMAGES:
+        raise HTTPException(status_code=400, detail=f"at most {MAX_IMAGES} images per request")
+    query = req.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query must not be empty")
+    try:
+        with State.lock:
+            img_emb = l2(embed_images(req.images))
+            txt_emb = l2(embed_text(PROMPT_PREFIX + query))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"could not process request: {exc}") from exc
+    scores = (img_emb @ txt_emb.reshape(-1)).astype(float)
+    order = np.argsort(-scores).tolist()
+    return {"query": query, "scores": scores.tolist(), "ranked_indices": order}

@@ -4,3 +4,4 @@ tmp/
 *.log
 .env
 .qwen-state.md
+__pycache__/

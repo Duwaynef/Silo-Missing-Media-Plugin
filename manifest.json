@@ -1,6 +1,6 @@
 {
   "plugin_id": "community.silo-missing-media",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -46,7 +46,7 @@
       "key": "thumbnails",
       "title": "Episode thumbnails",
       "description": "Which folders to scan and how thumbnails are generated. Silo reads the generated <episode>-thumb.jpg files when Local metadata / artwork is enabled. The folders must be writable by Silo.",
-      "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"media_paths\":{\"type\":\"string\"},\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"thumb_suffix\":{\"type\":\"string\",\"default\":\"-thumb.jpg\"},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"overwrite_existing\":{\"type\":\"boolean\",\"default\":false}}}",
+      "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"media_paths\":{\"type\":\"string\"},\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"thumb_suffix\":{\"type\":\"string\",\"default\":\"-thumb.jpg\"},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"overwrite_existing\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18}}}",
       "admin_form": {
         "fields": [
           {
@@ -117,6 +117,29 @@
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "required": false,
             "default_value": false
+          },
+          {
+            "key": "quality_filter",
+            "label": "Skip dark, flat or blurry frames",
+            "description": "Scores sample frames and avoids black, near-white, solid-color and blurry/transition frames. The scheduled task then tests several candidates per episode.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "required": false,
+            "default_value": true
+          },
+          {
+            "key": "clip_endpoint",
+            "label": "CLIP sidecar URL (optional)",
+            "description": "URL of the silo-missing-media-clip sidecar, for example http://192.168.1.100:8099/rank. When set, candidate frames are ranked by how well they match the episode title.",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "required": false
+          },
+          {
+            "key": "clip_candidates",
+            "label": "CLIP candidate frames",
+            "description": "Frames extracted and ranked per episode in the scheduled task when CLIP is enabled (9-48).",
+            "control": "ADMIN_FORM_CONTROL_NUMBER",
+            "required": false,
+            "default_value": 18
           }
         ]
       }

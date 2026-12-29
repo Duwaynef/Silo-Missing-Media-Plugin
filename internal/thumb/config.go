@@ -11,6 +11,9 @@ import (
 // DefaultThumbSuffix is the default sidecar suffix.
 const DefaultThumbSuffix = "-thumb.jpg"
 
+// DefaultClipCandidates is the default number of candidate frames when CLIP is enabled.
+const DefaultClipCandidates = 18
+
 // Config is the parsed plugin configuration.
 type Config struct {
 	MediaPaths        []string
@@ -22,12 +25,15 @@ type Config struct {
 	MaxPerRun         int
 	DryRun            bool
 	OverwriteExisting bool
+	QualityFilter     bool   // skip dark / flat / blurry frames
+	ClipEndpoint      string // optional CLIP sidecar URL
+	ClipCandidates    int    // candidate frames scored when CLIP is on
 	LogLevel          slog.Level
 }
 
 // DefaultConfig returns the documented defaults.
 func DefaultConfig() Config {
-	return Config{MinPercent: 20, MaxPercent: 75, ThumbSuffix: DefaultThumbSuffix, LogLevel: slog.LevelInfo}
+	return Config{MinPercent: 20, MaxPercent: 75, ThumbSuffix: DefaultThumbSuffix, QualityFilter: true, ClipCandidates: DefaultClipCandidates, LogLevel: slog.LevelInfo}
 }
 
 // ParseEntries builds a Config from Silo config entries, applying defaults and
@@ -58,6 +64,13 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 			}
 			cfg.DryRun = boolean(f["dry_run"])
 			cfg.OverwriteExisting = boolean(f["overwrite_existing"])
+			if v, ok := f["quality_filter"]; ok && v != nil {
+				cfg.QualityFilter = boolean(v)
+			}
+			cfg.ClipEndpoint = strings.TrimSpace(str(f["clip_endpoint"]))
+			if v, ok := num(f["clip_candidates"]); ok {
+				cfg.ClipCandidates = v
+			}
 		case "logging":
 			switch strings.ToLower(strings.TrimSpace(str(f["level"]))) {
 			case "debug":
@@ -69,6 +82,7 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 			}
 		}
 	}
+	cfg.ClipCandidates = clamp(cfg.ClipCandidates, 9, 48)
 	cfg.MinPercent = clamp(cfg.MinPercent, 1, 95)
 	cfg.MaxPercent = clamp(cfg.MaxPercent, 5, 99)
 	if cfg.MaxPercent < cfg.MinPercent {

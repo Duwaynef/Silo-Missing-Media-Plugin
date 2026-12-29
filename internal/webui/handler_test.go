@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -380,5 +381,52 @@ printf 'JPEG' > "$out"`)
 	r = f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
 	if r.GetStatusCode() != http.StatusGatewayTimeout || !strings.Contains(string(r.GetBody()), "error") {
 		t.Errorf("got %d %s", r.GetStatusCode(), r.GetBody())
+	}
+}
+
+func TestPreviewClipRankingAndFallback(t *testing.T) {
+	f := newFixture(t)
+	var query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query  string   `json:"query"`
+			Images []string `json:"images"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		query = req.Query
+		scores := make([]float64, len(req.Images))
+		for i := range scores {
+			scores[i] = float64(i) / 10 // later frames score higher
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"scores": scores})
+	}))
+	defer srv.Close()
+	base := f.h.Config
+	f.h.Config = func() thumb.Config { c := base(); c.ClipEndpoint = srv.URL; return c }
+
+	r := f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
+	var out previewResponse
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &out) != nil {
+		t.Fatalf("%d %s", r.GetStatusCode(), r.GetBody())
+	}
+	if !out.ClipUsed || out.ClipQuery != "Molly" || query != "Molly" || len(out.Frames) != 9 {
+		t.Fatalf("clip_used=%v query=%q sent=%q frames=%d", out.ClipUsed, out.ClipQuery, query, len(out.Frames))
+	}
+	for i := 1; i < len(out.Frames); i++ {
+		if out.Frames[i].Score > out.Frames[i-1].Score {
+			t.Errorf("frames not sorted by CLIP score at %d", i)
+		}
+	}
+	if out.Frames[0].Timestamp < out.Frames[8].Timestamp {
+		t.Error("highest score (latest frame) should come first")
+	}
+
+	// A failing sidecar must not fail the preview.
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "down", 500) })
+	r = f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
+	out = previewResponse{}
+	_ = json.Unmarshal(r.GetBody(), &out)
+	if r.GetStatusCode() != 200 || out.ClipUsed || !strings.Contains(out.ClipError, "HTTP 500") || len(out.Frames) != 9 {
+		t.Errorf("fallback: %d used=%v err=%q frames=%d", r.GetStatusCode(), out.ClipUsed, out.ClipError, len(out.Frames))
 	}
 }

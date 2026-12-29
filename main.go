@@ -19,7 +19,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.2.2"
+var version = "0.3.0"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -78,7 +78,10 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 		if err != nil {
 			return nil, err
 		}
-		gen = &thumb.FFmpegGenerator{Tools: tools, MinPercent: cfg.MinPercent, MaxPercent: cfg.MaxPercent}
+		gen = &thumb.SmartGenerator{
+			FFmpegGenerator: &thumb.FFmpegGenerator{Tools: tools, MinPercent: cfg.MinPercent, MaxPercent: cfg.MaxPercent},
+			QualityFilter:   cfg.QualityFilter, ClipEndpoint: cfg.ClipEndpoint, ClipCandidates: cfg.ClipCandidates, Log: log,
+		}
 	}
 	st, err := (&thumb.Scanner{Config: cfg, Gen: gen, Log: log}).Run(ctx)
 	log.Info("run finished", "scanned", st.Scanned, "skipped", st.Skipped, "created", st.Created,

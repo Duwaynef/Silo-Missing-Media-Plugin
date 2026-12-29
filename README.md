@@ -49,6 +49,11 @@ The plugin then appears in the plugin list and can be installed from there. `ind
 
 After installing, open **Missing Media** in Silo's admin navigation. Search episodes, optionally tick **Missing thumbs only**, click an episode and pick a **3×3 / 4×4 / 5×5** grid of random frames. Click any frame to save it as `<episode>-thumb.jpg` (this also overrides an existing thumbnail). **New random set** re-rolls the frames and **Refresh** rescans your folders (the list is cached for 2 minutes). On slow disks a large grid may return only the frames that finished in time; click **New random set** for more.
 
+## Smarter frame choice
+
+- **Quality filter** (on by default): candidate frames are scored in pure Go and dark, near-white, flat-color and blurry/transition frames are skipped. The scheduled task tests 6 candidates per episode and never skips an episode just because every frame looks dark. The picker lists the best-looking frames first.
+- **CLIP ranking** (optional): run the CPU-only [`sidecar/`](sidecar/README.md) container (`ghcr.io/duwaynef/silo-missing-media-clip`) and set **CLIP sidecar URL** (for example `http://192.168.1.100:8099/rank`). Frames are then ranked by how well they match the episode title; the picker shows a match score on each tile and the scheduled task tests **CLIP candidate frames** (default 18) per episode. If the sidecar is down, the plugin falls back to the quality score.
+
 ## Logs
 
 Plugin logs go to Silo's container log: `docker logs Silo`, or on Unraid **Docker → Silo → Logs**.

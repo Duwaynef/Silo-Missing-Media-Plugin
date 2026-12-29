@@ -439,3 +439,23 @@ func TestListEpisodesSidecarsFromDirListing(t *testing.T) {
 		}
 	}
 }
+
+func TestParseEntriesQualityAndClip(t *testing.T) {
+	if c := DefaultConfig(); !c.QualityFilter || c.ClipEndpoint != "" || c.ClipCandidates != 18 {
+		t.Errorf("defaults: %+v", c)
+	}
+	mk := func(m map[string]any) Config {
+		v, _ := structpb.NewStruct(m)
+		return ParseEntries([]*pluginv1.ConfigEntry{{Key: "thumbnails", Value: v}})
+	}
+	if c := mk(map[string]any{"media_paths": "/a"}); !c.QualityFilter || c.ClipCandidates != 18 {
+		t.Errorf("unset keeps defaults: %+v", c)
+	}
+	c := mk(map[string]any{"quality_filter": false, "clip_endpoint": " http://h:8099 ", "clip_candidates": 100})
+	if c.QualityFilter || c.ClipEndpoint != "http://h:8099" || c.ClipCandidates != 48 {
+		t.Errorf("parsed: %+v", c)
+	}
+	if c := mk(map[string]any{"clip_candidates": 2}); c.ClipCandidates != 9 {
+		t.Errorf("min clamp: %d", c.ClipCandidates)
+	}
+}

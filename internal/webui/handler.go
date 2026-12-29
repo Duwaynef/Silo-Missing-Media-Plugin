@@ -16,6 +16,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +46,8 @@ const (
 	defaultBudget    = 8 * time.Second
 	defaultCacheTTL  = 2 * time.Minute
 	deadlineMargin   = 2 * time.Second
+	clipTimeout      = 4 * time.Second
+	hardDeadline     = 9 * time.Second
 	maxBody          = 64 << 10
 )
 
@@ -318,6 +321,7 @@ type previewFrame struct {
 	Timestamp    float64 `json:"timestamp"`
 	Label        string  `json:"label"`
 	ImageDataURL string  `json:"image_data_url"`
+	Score        float64 `json:"score"`
 }
 
 type previewResponse struct {
@@ -325,6 +329,9 @@ type previewResponse struct {
 	Duration  float64        `json:"duration"`
 	Frames    []previewFrame `json:"frames"`
 	Partial   bool           `json:"partial,omitempty"`
+	ClipUsed  bool           `json:"clip_used"`
+	ClipQuery string         `json:"clip_query,omitempty"`
+	ClipError string         `json:"clip_error,omitempty"`
 }
 
 func decode(body []byte, v any) error {
@@ -381,7 +388,9 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 		lo, hi = 0, duration
 	}
 	step := (hi - lo) / float64(n)
+	start := time.Now()
 	frames := make([]previewFrame, n)
+	raw := make([][]byte, n)
 	for i := range frames {
 		ts := lo + step*(float64(i)+rnd())
 		ts = math.Round(math.Min(ts, math.Max(duration-0.5, 0))*1000) / 1000
@@ -425,6 +434,7 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 				}
 				return
 			}
+			raw[i] = img
 			frames[i].ImageDataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img)
 		}()
 	}
@@ -435,16 +445,70 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 	if firstErr != nil {
 		return jsonResp(http.StatusBadGateway, apiError{"preview failed: " + firstErr.Error()})
 	}
-	done := frames[:0:0]
-	for _, f := range frames {
-		if f.ImageDataURL != "" {
-			done = append(done, f)
-		}
+	type item struct {
+		f   previewFrame
+		raw []byte
+		acc bool
 	}
-	if len(done) == 0 {
+	var items []item
+	for i, f := range frames {
+		if f.ImageDataURL == "" {
+			continue
+		}
+		it := item{f: f, raw: raw[i]}
+		if q, err := thumb.ScoreJPEG(raw[i]); err == nil {
+			it.f.Score, it.acc = q.Score, q.Acceptable
+		}
+		items = append(items, it)
+	}
+	if len(items) == 0 {
 		return jsonResp(http.StatusGatewayTimeout, apiError{"no preview frame finished in time; the storage may be spinning up or slow, try again"})
 	}
-	return jsonResp(http.StatusOK, previewResponse{VideoPath: filepath.Clean(req.VideoPath), Duration: duration, Frames: done, Partial: len(done) < len(frames)})
+	resp := previewResponse{VideoPath: filepath.Clean(req.VideoPath), Duration: duration, Partial: len(items) < len(frames)}
+
+	if cfg.ClipEndpoint != "" {
+		query := thumb.EpisodeQuery(video)
+		resp.ClipQuery = query
+		hardEnd := start.Add(hardDeadline)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(hardEnd) {
+			hardEnd = dl
+		}
+		timeout := min(clipTimeout, time.Until(hardEnd)-300*time.Millisecond)
+		if timeout < 300*time.Millisecond {
+			resp.ClipError = "no time left to rank frames with CLIP"
+		} else {
+			cctx, ccancel := context.WithTimeout(ctx, timeout)
+			jpegs := make([][]byte, len(items))
+			for i, it := range items {
+				jpegs[i] = it.raw
+			}
+			scores, err := thumb.RankFrames(cctx, cfg.ClipEndpoint, query, jpegs)
+			ccancel()
+			if err != nil {
+				resp.ClipError = err.Error()
+			} else {
+				resp.ClipUsed = true
+				for i := range items {
+					items[i].f.Score = scores[i]
+				}
+				sort.SliceStable(items, func(a, b int) bool { return items[a].f.Score > items[b].f.Score })
+			}
+		}
+	}
+	if !resp.ClipUsed && cfg.QualityFilter {
+		// Best-looking frames first; unacceptable ones sink. Stable, so ties stay chronological.
+		sort.SliceStable(items, func(a, b int) bool {
+			if items[a].acc != items[b].acc {
+				return items[a].acc
+			}
+			return items[a].f.Score > items[b].f.Score
+		})
+	}
+	resp.Frames = make([]previewFrame, len(items))
+	for i, it := range items {
+		resp.Frames[i] = it.f
+	}
+	return jsonResp(http.StatusOK, resp)
 }
 
 // FormatLabel renders seconds as MM:SS (or H:MM:SS past an hour).

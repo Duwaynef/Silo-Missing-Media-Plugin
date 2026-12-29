@@ -1,0 +1,11 @@
+services:
+  silo-clip:
+    image: ghcr.io/duwaynef/silo-missing-media-clip:latest
+    container_name: silo-clip
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    volumes:
+      - /mnt/cache/appdata/silo-clip-models:/models
+    environment:
+      PROMPT_PREFIX: "a TV show frame showing "
