@@ -37,18 +37,21 @@ func IsIgnoredDir(name string) bool {
 	return ignoredDirs[strings.ToLower(name)]
 }
 
-// HasSidecar reports whether any recognised local thumbnail exists beside video.
-func HasSidecar(video string) bool {
+// FindSidecar returns the first existing local thumbnail beside video, or "".
+func FindSidecar(video string) string {
 	base := strings.TrimSuffix(video, filepath.Ext(video))
 	for _, ext := range imageExtensions {
 		for _, p := range []string{base + "-thumb" + ext, base + ext} {
 			if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
-				return true
+				return p
 			}
 		}
 	}
-	return false
+	return ""
 }
+
+// HasSidecar reports whether any recognised local thumbnail exists beside video.
+func HasSidecar(video string) bool { return FindSidecar(video) != "" }
 
 // ThumbPath returns the sidecar destination for video.
 func ThumbPath(video, suffix string) string {

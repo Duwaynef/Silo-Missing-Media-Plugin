@@ -1,0 +1,422 @@
+// Package webui serves the admin picker UI and its JSON API over Silo's
+// http_routes.v1 capability.
+package webui
+
+import (
+	"context"
+	crand "crypto/rand"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httproute"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+//go:embed index.html
+var indexHTML string
+
+// Route paths served by the plugin.
+const (
+	PagePath     = "/missing-media"
+	EpisodesPath = "/missing-media/api/episodes"
+	PreviewPath  = "/missing-media/api/preview"
+	SavePath     = "/missing-media/api/save"
+)
+
+const (
+	maxEpisodes      = 5000
+	previewWorkers   = 4
+	previewFrameTime = 60 * time.Second
+	maxBody          = 64 << 10
+)
+
+// Handler implements the plugin's HTTP routes.
+type Handler struct {
+	// Config returns the current plugin configuration.
+	Config func() thumb.Config
+	// Tools resolves ffmpeg/ffprobe; defaults to thumb.ResolveTools.
+	Tools func(thumb.Config) (thumb.Tools, error)
+	// Rand returns a float in [0,1); defaults to math/rand/v2.
+	Rand func() float64
+
+	mu   sync.Mutex
+	csrf map[int]string
+}
+
+type apiError struct {
+	Error string `json:"error"`
+}
+
+// Handle dispatches a request. Every route is admin-only.
+func (h *Handler) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
+	if req == nil {
+		return jsonResp(http.StatusForbidden, apiError{"admin access required"})
+	}
+	viewer, ok := httproute.ViewerOf(req)
+	if !ok || !viewer.Admin {
+		return jsonResp(http.StatusForbidden, apiError{"admin access required"})
+	}
+	path := strings.TrimRight(req.GetPath(), "/")
+	method := req.GetMethod()
+	if method == http.MethodPost && !h.validCSRF(viewer.UserID, req.GetBody()) {
+		return jsonResp(http.StatusForbidden, apiError{"request token is invalid; reload the page"})
+	}
+	switch {
+	case method == http.MethodGet && path == PagePath:
+		return h.page(viewer)
+	case method == http.MethodGet && path == EpisodesPath:
+		return h.episodes(ctx, req)
+	case method == http.MethodPost && path == PreviewPath:
+		return h.preview(ctx, req.GetBody())
+	case method == http.MethodPost && path == SavePath:
+		return h.save(ctx, req.GetBody())
+	}
+	return jsonResp(http.StatusNotFound, apiError{"not found"})
+}
+
+func (h *Handler) config() thumb.Config {
+	if h.Config == nil {
+		return thumb.DefaultConfig()
+	}
+	return h.Config()
+}
+
+func (h *Handler) tools(cfg thumb.Config) (thumb.Tools, error) {
+	if h.Tools != nil {
+		return h.Tools(cfg)
+	}
+	return thumb.ResolveTools(cfg.FFmpegPath, cfg.FFprobePath)
+}
+
+// CSRFToken returns (creating if needed) the per-admin request token.
+func (h *Handler) CSRFToken(userID int) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.csrf == nil {
+		h.csrf = map[int]string{}
+	}
+	if t := h.csrf[userID]; t != "" {
+		return t
+	}
+	b := make([]byte, 24)
+	if _, err := crand.Read(b); err != nil {
+		return ""
+	}
+	t := hex.EncodeToString(b)
+	h.csrf[userID] = t
+	return t
+}
+
+func (h *Handler) validCSRF(userID int, body []byte) bool {
+	var p struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if json.Unmarshal(body, &p) != nil || p.CSRFToken == "" {
+		return false
+	}
+	h.mu.Lock()
+	want := h.csrf[userID]
+	h.mu.Unlock()
+	return want != "" && subtle.ConstantTimeCompare([]byte(want), []byte(p.CSRFToken)) == 1
+}
+
+func safeTheme(theme string) string {
+	switch t := strings.ToLower(strings.TrimSpace(theme)); t {
+	case "midnight-cinema", "cinema-light", "cobalt-studio", "oxblood-noir", "evergreen-studio":
+		return t
+	}
+	return "midnight-cinema"
+}
+
+func (h *Handler) page(v httproute.Viewer) *pluginv1.HandleHTTPResponse {
+	body := strings.NewReplacer("{{CSRF}}", h.CSRFToken(v.UserID), "{{THEME}}", safeTheme(v.Theme)).Replace(indexHTML)
+	return &pluginv1.HandleHTTPResponse{StatusCode: http.StatusOK, Body: []byte(body), Headers: map[string]string{
+		"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+		"Referrer-Policy": "no-referrer",
+	}}
+}
+
+func queryValue(req *pluginv1.HandleHTTPRequest, key string) string {
+	v := req.GetQuery().GetFields()[key]
+	if v == nil {
+		return ""
+	}
+	if l := v.GetListValue(); l != nil && len(l.GetValues()) > 0 {
+		v = l.GetValues()[0]
+	}
+	if _, isBool := v.GetKind().(*structpb.Value_BoolValue); isBool {
+		return strconv.FormatBool(v.GetBoolValue())
+	}
+	return v.GetStringValue()
+}
+
+type episodesResponse struct {
+	Episodes   []thumb.Episode `json:"episodes"`
+	Total      int             `json:"total"`
+	Missing    int             `json:"missing"`
+	Truncated  bool            `json:"truncated"`
+	Configured bool            `json:"configured"`
+}
+
+func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
+	cfg := h.config()
+	if len(cfg.MediaPaths) == 0 {
+		return jsonResp(http.StatusOK, episodesResponse{Episodes: []thumb.Episode{}, Configured: false})
+	}
+	all, truncated, err := thumb.ListEpisodes(ctx, cfg, maxEpisodes)
+	if err != nil {
+		return jsonResp(http.StatusInternalServerError, apiError{"scan failed: " + err.Error()})
+	}
+	q := strings.ToLower(strings.TrimSpace(queryValue(req, "q")))
+	missingOnly := strings.EqualFold(queryValue(req, "missing_only"), "true")
+	out := make([]thumb.Episode, 0, len(all))
+	missing := 0
+	for _, ep := range all {
+		if q != "" && !strings.Contains(strings.ToLower(ep.Show+"/"+ep.Filename), q) {
+			continue
+		}
+		if !ep.HasThumb {
+			missing++
+		} else if missingOnly {
+			continue
+		}
+		out = append(out, ep)
+	}
+	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Truncated: truncated, Configured: true})
+}
+
+// ResolveVideo validates that videoPath, after Clean and EvalSymlinks, is a
+// video file strictly inside one of the media roots and returns its resolved
+// path.
+func ResolveVideo(videoPath string, roots []string) (string, error) {
+	if strings.TrimSpace(videoPath) == "" || strings.ContainsRune(videoPath, 0) {
+		return "", errors.New("video_path is required")
+	}
+	clean := filepath.Clean(videoPath)
+	if !filepath.IsAbs(clean) {
+		return "", errors.New("video_path must be an absolute path")
+	}
+	if !thumb.IsVideo(clean) {
+		return "", errors.New("video_path is not a supported video file")
+	}
+	real, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", errors.New("video file not found")
+	}
+	if !thumb.IsVideo(real) {
+		return "", errors.New("video_path is not a supported video file")
+	}
+	for _, root := range roots {
+		rr, err := filepath.EvalSymlinks(filepath.Clean(root))
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(rr, real)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return real, nil
+	}
+	return "", errors.New("video_path is outside the configured media paths")
+}
+
+// GridSize validates a requested grid. 0 defaults to 3; 3/4/5 (or the cell
+// counts 9/16/25) are allowed. It returns the edge length.
+func GridSize(n int) (int, error) {
+	switch n {
+	case 0, 3, 9:
+		return 3, nil
+	case 4, 16:
+		return 4, nil
+	case 5, 25:
+		return 5, nil
+	}
+	return 0, errors.New("grid must be 3, 4 or 5")
+}
+
+type previewRequest struct {
+	VideoPath string `json:"video_path"`
+	Grid      int    `json:"grid"`
+}
+
+type previewFrame struct {
+	Timestamp    float64 `json:"timestamp"`
+	Label        string  `json:"label"`
+	ImageDataURL string  `json:"image_data_url"`
+}
+
+type previewResponse struct {
+	VideoPath string         `json:"video_path"`
+	Duration  float64        `json:"duration"`
+	Frames    []previewFrame `json:"frames"`
+}
+
+func decode(body []byte, v any) error {
+	if len(body) > maxBody {
+		return errors.New("request too large")
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return errors.New("invalid JSON body")
+	}
+	return nil
+}
+
+func (h *Handler) generator(cfg thumb.Config) (*thumb.FFmpegGenerator, *pluginv1.HandleHTTPResponse) {
+	tools, err := h.tools(cfg)
+	if err != nil {
+		return nil, jsonResp(http.StatusServiceUnavailable, apiError{err.Error()})
+	}
+	return &thumb.FFmpegGenerator{Tools: tools, MinPercent: cfg.MinPercent, MaxPercent: cfg.MaxPercent}, nil
+}
+
+func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
+	var req previewRequest
+	if err := decode(body, &req); err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	edge, err := GridSize(req.Grid)
+	if err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	cfg := h.config()
+	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
+	if err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	gen, bad := h.generator(cfg)
+	if bad != nil {
+		return bad
+	}
+	duration, err := gen.Duration(ctx, video)
+	if err != nil || duration <= 0 {
+		return jsonResp(http.StatusBadGateway, apiError{"could not read the video duration (is ffprobe working?)"})
+	}
+
+	n := edge * edge
+	rnd := h.Rand
+	if rnd == nil {
+		rnd = rand.Float64
+	}
+	// One random point inside each of n equal slices of [min%,max%]: random,
+	// but spread across the episode and already sorted.
+	lo := duration * float64(cfg.MinPercent) / 100
+	hi := duration * float64(max(cfg.MaxPercent, cfg.MinPercent)) / 100
+	if duration < 2*thumb.FallbackOffsetSeconds {
+		lo, hi = 0, duration
+	}
+	step := (hi - lo) / float64(n)
+	frames := make([]previewFrame, n)
+	for i := range frames {
+		ts := lo + step*(float64(i)+rnd())
+		ts = math.Round(math.Min(ts, math.Max(duration-0.5, 0))*1000) / 1000
+		frames[i].Timestamp = ts
+		frames[i].Label = FormatLabel(ts)
+	}
+
+	gctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, previewWorkers)
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	for i := range frames {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-gctx.Done():
+				return
+			}
+			fctx, fcancel := context.WithTimeout(gctx, previewFrameTime)
+			defer fcancel()
+			img, err := gen.PreviewFrame(fctx, video, frames[i].Timestamp)
+			if err != nil {
+				errOnce.Do(func() { firstErr = err; cancel() })
+				return
+			}
+			frames[i].ImageDataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img)
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return jsonResp(http.StatusRequestTimeout, apiError{"request cancelled"})
+	}
+	if firstErr != nil {
+		return jsonResp(http.StatusBadGateway, apiError{"preview failed: " + firstErr.Error()})
+	}
+	return jsonResp(http.StatusOK, previewResponse{VideoPath: filepath.Clean(req.VideoPath), Duration: duration, Frames: frames})
+}
+
+// FormatLabel renders seconds as MM:SS (or H:MM:SS past an hour).
+func FormatLabel(sec float64) string {
+	t := int(sec)
+	if t < 0 {
+		t = 0
+	}
+	if t >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", t/3600, t%3600/60, t%60)
+	}
+	return fmt.Sprintf("%02d:%02d", t/60, t%60)
+}
+
+type saveRequest struct {
+	VideoPath string   `json:"video_path"`
+	Timestamp *float64 `json:"timestamp"`
+}
+
+type saveResponse struct {
+	OK        bool    `json:"ok"`
+	ThumbPath string  `json:"thumb_path"`
+	Timestamp float64 `json:"timestamp"`
+}
+
+func (h *Handler) save(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
+	var req saveRequest
+	if err := decode(body, &req); err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	if req.Timestamp == nil || math.IsNaN(*req.Timestamp) || math.IsInf(*req.Timestamp, 0) || *req.Timestamp < 0 {
+		return jsonResp(http.StatusBadRequest, apiError{"timestamp must be a non-negative number"})
+	}
+	cfg := h.config()
+	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
+	if err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	gen, bad := h.generator(cfg)
+	if bad != nil {
+		return bad
+	}
+	dest := thumb.ThumbPath(video, cfg.ThumbSuffix)
+	if err := gen.ExtractFrame(ctx, video, dest, *req.Timestamp); err != nil {
+		return jsonResp(http.StatusInternalServerError, apiError{"could not save thumbnail: " + err.Error()})
+	}
+	return jsonResp(http.StatusOK, saveResponse{OK: true, ThumbPath: dest, Timestamp: *req.Timestamp})
+}
+
+func jsonResp(status int, v any) *pluginv1.HandleHTTPResponse {
+	body, err := json.Marshal(v)
+	if err != nil {
+		status, body = http.StatusInternalServerError, []byte(`{"error":"response encoding failed"}`)
+	}
+	return &pluginv1.HandleHTTPResponse{StatusCode: int32(status), Body: body, Headers: map[string]string{
+		"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
+	}}
+}

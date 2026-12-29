@@ -165,6 +165,35 @@ func (g *FFmpegGenerator) Generate(ctx context.Context, video, dest string) erro
 	return g.extract(ctx, video, dest, ts)
 }
 
+// ExtractFrame writes a full-quality frame at ts seconds to dest atomically
+// (temp file + rename).
+func (g *FFmpegGenerator) ExtractFrame(ctx context.Context, video, dest string, ts float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return g.extract(ctx, video, dest, ts)
+}
+
+// PreviewFrame returns a compact JPEG (360px wide) of the frame at ts seconds.
+func (g *FFmpegGenerator) PreviewFrame(ctx context.Context, video string, ts float64) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, g.Tools.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-ss", strconv.FormatFloat(ts, 'f', 3, 64), "-i", video,
+		"-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", "-f", "mjpeg", "pipe:1")
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if out.Len() == 0 {
+		return nil, errors.New("ffmpeg produced an empty image")
+	}
+	return out.Bytes(), nil
+}
+
 func (g *FFmpegGenerator) extract(ctx context.Context, video, dest string, ts float64) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".thumb-*"+filepath.Ext(dest))
 	if err != nil {

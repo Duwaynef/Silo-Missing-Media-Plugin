@@ -22,8 +22,11 @@ func TestManifestValid(t *testing.T) {
 		t.Errorf("platforms: %v", m.GetSupportedPlatforms())
 	}
 	caps := m.GetCapabilities()
-	if len(caps) != 1 || caps[0].GetType() != "scheduled_task.v1" || caps[0].GetId() != taskID {
+	if len(caps) != 2 || caps[0].GetType() != "scheduled_task.v1" || caps[0].GetId() != taskID {
 		t.Fatalf("capabilities: %v", caps)
+	}
+	if caps[1].GetType() != "http_routes.v1" || caps[1].GetId() != "missing-media-admin" {
+		t.Fatalf("http_routes capability: %v", caps[1])
 	}
 	if caps[0].GetScheduledTask().GetDefaultTrigger().GetType() != "daily" {
 		t.Error("default trigger should be daily")
@@ -88,6 +91,44 @@ func TestCatalogPresentation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := manifest.ValidateCatalogPresentation(m, "https://github.com/Duwaynef/Silo-Missing-Media-Plugin"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPRoutes(t *testing.T) {
+	m, err := manifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version != "0.2.0" {
+		t.Errorf("version = %q", version)
+	}
+	want := map[string]string{
+		"/missing-media":              "GET",
+		"/missing-media/api/episodes": "GET",
+		"/missing-media/api/preview":  "POST",
+		"/missing-media/api/save":     "POST",
+	}
+	routes := m.GetHttpRoutes()
+	if len(routes) != len(want) {
+		t.Fatalf("routes: %v", routes)
+	}
+	for _, r := range routes {
+		if want[r.GetPath()] != r.GetMethod() {
+			t.Errorf("unexpected route %s %s", r.GetMethod(), r.GetPath())
+		}
+		if r.GetAccess() != "admin" {
+			t.Errorf("route %s must be admin-only, got %v", r.GetPath(), r.GetAccess())
+		}
+		delete(want, r.GetPath())
+		if r.GetPath() == "/missing-media" && (!r.GetNavigable() || r.GetNavigationLabel() == "") {
+			t.Errorf("page route must be navigable: %v", r)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing routes: %v", want)
+	}
+	if err := manifest.Validate(m); err != nil {
 		t.Fatal(err)
 	}
 }

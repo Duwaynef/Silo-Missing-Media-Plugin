@@ -1,0 +1,308 @@
+package webui
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+func writeExe(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+type fixture struct {
+	h    *Handler
+	root string
+	tv   string
+	log  string
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	root := t.TempDir()
+	tv := filepath.Join(root, "tv")
+	show := filepath.Join(tv, "Molly Show", "Season 1")
+	if err := os.MkdirAll(show, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := filepath.Join(tv, "Other Show")
+	_ = os.MkdirAll(otherDir, 0o755)
+	if err := os.WriteFile(filepath.Join(otherDir, "Other S01E01.mp4"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"Molly S01E01.mkv", "Molly S01E02.mkv", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(show, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Molly S01E02 already has a thumbnail.
+	if err := os.WriteFile(filepath.Join(show, "Molly S01E02-thumb.jpg"), []byte("jpg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	_ = os.MkdirAll(bin, 0o755)
+	logf := filepath.Join(root, "ffmpeg.log")
+	probe := writeExe(t, bin, "ffprobe", `echo 1000`)
+	// Writes the seek time to the log; outputs to the last arg, or stdout for pipe:1.
+	ffmpeg := writeExe(t, bin, "ffmpeg", `ss=""; prev=""; for a; do [ "$prev" = "-ss" ] && ss="$a"; prev="$a"; out="$a"; done
+echo "$ss" >> `+logf+`
+if [ "$out" = "pipe:1" ]; then printf 'JPEGDATA'; else printf 'FULL-%s' "$ss" > "$out"; fi`)
+	f := &fixture{root: root, tv: tv, log: logf}
+	f.h = &Handler{
+		Config: func() thumb.Config {
+			c := thumb.DefaultConfig()
+			c.MediaPaths = []string{tv}
+			return c
+		},
+		Tools: func(thumb.Config) (thumb.Tools, error) { return thumb.Tools{FFmpeg: ffmpeg, FFprobe: probe}, nil },
+		Rand:  func() float64 { return 0.5 },
+	}
+	return f
+}
+
+func (f *fixture) ep(name string) string {
+	return filepath.Join(f.tv, "Molly Show", "Season 1", name)
+}
+
+func (f *fixture) get(t *testing.T, path string, query map[string]any) *pluginv1.HandleHTTPResponse {
+	t.Helper()
+	q, _ := structpb.NewStruct(query)
+	return f.h.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "GET", Path: path, Query: q, Headers: adminHeaders()})
+}
+
+func adminHeaders() map[string]string {
+	return map[string]string{"X-Silo-User-Id": "1", "X-Silo-User-Role": "admin"}
+}
+
+func (f *fixture) post(t *testing.T, path string, body map[string]any) *pluginv1.HandleHTTPResponse {
+	t.Helper()
+	body["csrf_token"] = f.h.CSRFToken(1)
+	b, _ := json.Marshal(body)
+	return f.h.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "POST", Path: path, Body: b, Headers: adminHeaders()})
+}
+
+func TestAdminOnlyAndCSRF(t *testing.T) {
+	f := newFixture(t)
+	for _, h := range []map[string]string{nil, {"X-Silo-User-Id": "2", "X-Silo-User-Role": "user"}} {
+		r := f.h.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "GET", Path: PagePath, Headers: h})
+		if r.GetStatusCode() != http.StatusForbidden {
+			t.Errorf("non-admin %v got %d", h, r.GetStatusCode())
+		}
+	}
+	r := f.h.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "POST", Path: SavePath, Headers: adminHeaders(),
+		Body: []byte(`{"video_path":"x","timestamp":1,"csrf_token":"bad"}`)})
+	if r.GetStatusCode() != http.StatusForbidden {
+		t.Errorf("bad csrf got %d", r.GetStatusCode())
+	}
+	page := f.get(t, PagePath, nil)
+	if page.GetStatusCode() != 200 || !strings.Contains(string(page.GetBody()), f.h.CSRFToken(1)) || strings.Contains(string(page.GetBody()), "{{CSRF}}") {
+		t.Errorf("page not rendered with token: %d", page.GetStatusCode())
+	}
+}
+
+func TestResolveVideoRejections(t *testing.T) {
+	f := newFixture(t)
+	roots := []string{f.tv}
+	outside := filepath.Join(f.root, "outside.mkv")
+	_ = os.WriteFile(outside, []byte("x"), 0o644)
+	link := f.ep("escape.mkv")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"traversal":      f.tv + "/Molly Show/../../outside.mkv",
+		"outside":        outside,
+		"symlink escape": link,
+		"bad extension":  f.ep("notes.txt"),
+		"relative":       "Molly Show/Season 1/Molly S01E01.mkv",
+		"root itself":    f.tv,
+		"missing":        f.ep("nope.mkv"),
+		"empty":          "",
+	}
+	for name, p := range cases {
+		if _, err := ResolveVideo(p, roots); err == nil {
+			t.Errorf("%s: %q should be rejected", name, p)
+		}
+	}
+	if _, err := ResolveVideo(f.ep("Molly S01E01.mkv"), roots); err != nil {
+		t.Errorf("valid path rejected: %v", err)
+	}
+	if _, err := ResolveVideo(f.tv+"/Molly Show/Season 1/../Season 1/Molly S01E01.mkv", roots); err != nil {
+		t.Errorf("inner .. that stays inside should be fine: %v", err)
+	}
+	// Endpoints return 400 for traversal.
+	for _, p := range []string{SavePath, PreviewPath} {
+		r := f.post(t, p, map[string]any{"video_path": cases["traversal"], "timestamp": 5, "grid": 3})
+		if r.GetStatusCode() != http.StatusBadRequest {
+			t.Errorf("%s traversal got %d", p, r.GetStatusCode())
+		}
+	}
+}
+
+func TestGridSize(t *testing.T) {
+	for in, want := range map[int]int{0: 3, 3: 3, 9: 3, 4: 4, 16: 4, 5: 5, 25: 5} {
+		got, err := GridSize(in)
+		if err != nil || got != want {
+			t.Errorf("GridSize(%d) = %d, %v", in, got, err)
+		}
+	}
+	for _, in := range []int{-1, 1, 2, 6, 7, 10, 100} {
+		if _, err := GridSize(in); err == nil {
+			t.Errorf("GridSize(%d) should fail", in)
+		}
+	}
+	f := newFixture(t)
+	r := f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 7})
+	if r.GetStatusCode() != http.StatusBadRequest {
+		t.Errorf("grid 7 got %d", r.GetStatusCode())
+	}
+}
+
+func TestEpisodesFilters(t *testing.T) {
+	f := newFixture(t)
+	decodeEps := func(r *pluginv1.HandleHTTPResponse) episodesResponse {
+		var out episodesResponse
+		if r.GetStatusCode() != 200 {
+			t.Fatalf("status %d: %s", r.GetStatusCode(), r.GetBody())
+		}
+		if err := json.Unmarshal(r.GetBody(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	all := decodeEps(f.get(t, EpisodesPath, nil))
+	if all.Total != 3 || all.Missing != 2 || !all.Configured {
+		t.Errorf("all: %+v", all)
+	}
+	q := decodeEps(f.get(t, EpisodesPath, map[string]any{"q": "MOLLY"}))
+	if q.Total != 2 {
+		t.Errorf("q=MOLLY total %d", q.Total)
+	}
+	mo := decodeEps(f.get(t, EpisodesPath, map[string]any{"q": "molly", "missing_only": "true"}))
+	if mo.Total != 1 || mo.Episodes[0].Filename != "Molly S01E01.mkv" || mo.Episodes[0].HasThumb {
+		t.Errorf("missing_only: %+v", mo)
+	}
+	var has thumb.Episode
+	for _, e := range all.Episodes {
+		if e.Filename == "Molly S01E02.mkv" {
+			has = e
+		}
+	}
+	if !has.HasThumb || !strings.HasSuffix(has.ThumbPath, "Molly S01E02-thumb.jpg") || has.Show != "Molly Show/Season 1" {
+		t.Errorf("has-thumb episode: %+v", has)
+	}
+	f.h.Config = func() thumb.Config { return thumb.DefaultConfig() }
+	if r := decodeEps(f.get(t, EpisodesPath, nil)); r.Configured || len(r.Episodes) != 0 {
+		t.Errorf("unconfigured: %+v", r)
+	}
+}
+
+func TestPreviewFrames(t *testing.T) {
+	f := newFixture(t)
+	for _, grid := range []int{3, 4, 5} {
+		r := f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": grid})
+		if r.GetStatusCode() != 200 {
+			t.Fatalf("grid %d: %d %s", grid, r.GetStatusCode(), r.GetBody())
+		}
+		var out previewResponse
+		if err := json.Unmarshal(r.GetBody(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Frames) != grid*grid || out.Duration != 1000 {
+			t.Fatalf("grid %d: %d frames, duration %v", grid, len(out.Frames), out.Duration)
+		}
+		prev := -1.0
+		for _, fr := range out.Frames {
+			if fr.Timestamp < 200 || fr.Timestamp > 750 || fr.Timestamp <= prev {
+				t.Errorf("timestamp %v outside [200,750] or unsorted", fr.Timestamp)
+			}
+			prev = fr.Timestamp
+			if fr.Label == "" || !strings.HasPrefix(fr.ImageDataURL, "data:image/jpeg;base64,") {
+				t.Errorf("bad frame %+v", fr)
+			}
+		}
+	}
+}
+
+func TestPreviewFfmpegFailure(t *testing.T) {
+	f := newFixture(t)
+	bad := writeExe(t, filepath.Join(f.root, "bin"), "ffmpeg-bad", `echo boom >&2; exit 1`)
+	probe := filepath.Join(f.root, "bin", "ffprobe")
+	f.h.Tools = func(thumb.Config) (thumb.Tools, error) { return thumb.Tools{FFmpeg: bad, FFprobe: probe}, nil }
+	r := f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
+	if r.GetStatusCode() != http.StatusBadGateway || !strings.Contains(string(r.GetBody()), "boom") {
+		t.Errorf("got %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	f.h.Tools = func(thumb.Config) (thumb.Tools, error) { return thumb.Tools{}, os.ErrNotExist }
+	r = f.post(t, PreviewPath, map[string]any{"video_path": f.ep("Molly S01E01.mkv"), "grid": 3})
+	if r.GetStatusCode() != http.StatusServiceUnavailable {
+		t.Errorf("missing tools got %d", r.GetStatusCode())
+	}
+}
+
+func TestSaveWritesThumbAtTimestamp(t *testing.T) {
+	f := newFixture(t)
+	video := f.ep("Molly S01E01.mkv")
+	r := f.post(t, SavePath, map[string]any{"video_path": video, "timestamp": 123.5})
+	if r.GetStatusCode() != 200 {
+		t.Fatalf("%d %s", r.GetStatusCode(), r.GetBody())
+	}
+	var out saveResponse
+	_ = json.Unmarshal(r.GetBody(), &out)
+	want := f.ep("Molly S01E01-thumb.jpg")
+	if !out.OK || out.ThumbPath != want || out.Timestamp != 123.5 {
+		t.Errorf("response %+v", out)
+	}
+	got, err := os.ReadFile(want)
+	if err != nil || string(got) != "FULL-123.500" {
+		t.Errorf("thumb content %q err %v", got, err)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(want))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".thumb-") {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+	// Overriding an existing thumb works too.
+	if r := f.post(t, SavePath, map[string]any{"video_path": f.ep("Molly S01E02.mkv"), "timestamp": 0}); r.GetStatusCode() != 200 {
+		t.Errorf("override: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	// Negative / missing timestamps are rejected and write nothing.
+	for _, body := range []map[string]any{{"video_path": video, "timestamp": -1}, {"video_path": video}} {
+		if r := f.post(t, SavePath, body); r.GetStatusCode() != http.StatusBadRequest {
+			t.Errorf("%v got %d", body, r.GetStatusCode())
+		}
+	}
+	// ffmpeg failure surfaces an error and leaves no file.
+	other := filepath.Join(f.tv, "Other Show", "Other S01E01.mp4")
+	bad := writeExe(t, filepath.Join(f.root, "bin"), "ffmpeg-bad", `echo "Read-only file system" >&2; exit 1`)
+	f.h.Tools = func(thumb.Config) (thumb.Tools, error) { return thumb.Tools{FFmpeg: bad, FFprobe: "x"}, nil }
+	r = f.post(t, SavePath, map[string]any{"video_path": other, "timestamp": 5})
+	if r.GetStatusCode() != http.StatusInternalServerError || !strings.Contains(string(r.GetBody()), "Read-only") {
+		t.Errorf("failure: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	if _, err := os.Stat(filepath.Join(f.tv, "Other Show", "Other S01E01-thumb.jpg")); err == nil {
+		t.Error("failed save must not leave a thumbnail")
+	}
+}
+
+func TestFormatLabel(t *testing.T) {
+	for in, want := range map[float64]string{0: "00:00", 65.9: "01:05", 3599: "59:59", 3725: "1:02:05", -3: "00:00"} {
+		if got := FormatLabel(in); got != want {
+			t.Errorf("FormatLabel(%v) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/webui"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -18,14 +19,36 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 const taskID = "fill-missing-episode-thumbs"
 
 type server struct {
 	pluginv1.UnimplementedScheduledTaskServer
+	pluginv1.UnimplementedHttpRoutesServer
 	mu  sync.RWMutex
 	cfg thumb.Config
+	web *webui.Handler
+}
+
+func newServer() *server {
+	s := &server{cfg: thumb.DefaultConfig()}
+	s.web = &webui.Handler{Config: s.config}
+	return s
+}
+
+func (s *server) config() thumb.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+// Handle serves the admin UI and API routes (http_routes.v1).
+func (s *server) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*pluginv1.HandleHTTPResponse, error) {
+	if s.web == nil {
+		s.web = &webui.Handler{Config: s.config}
+	}
+	return s.web.Handle(ctx, req), nil
 }
 
 func (s *server) configure(_ context.Context, entries []*pluginv1.ConfigEntry) error {
@@ -71,8 +94,9 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 }
 
 func main() {
-	s := &server{cfg: thumb.DefaultConfig()}
+	s := newServer()
 	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{
 		ScheduledTask: s,
+		HttpRoutes:    s,
 	}, runtime.WithConfigure(s.configure))
 }
