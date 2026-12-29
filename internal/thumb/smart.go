@@ -25,11 +25,49 @@ const (
 	candidateWorkers      = 4
 )
 
-// Generate implements Generator.
+// Generate implements Generator: it writes the best frame to dest.
 func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error {
 	if !g.QualityFilter && g.ClipEndpoint == "" {
 		return g.FFmpegGenerator.Generate(ctx, video, dest)
 	}
+	ts, err := g.pick(ctx, video, EpisodeQuery(video))
+	if err != nil {
+		return err
+	}
+	return g.ExtractFrame(ctx, video, dest, ts)
+}
+
+// BestFrame returns the best full-quality JPEG of video in memory (no file is
+// written next to the media). query is the CLIP text, for example
+// "Show Name Episode Title".
+func (g *SmartGenerator) BestFrame(ctx context.Context, video, query string) ([]byte, error) {
+	var ts float64
+	if !g.QualityFilter && g.ClipEndpoint == "" {
+		ts = g.randomTimestamp(ctx, video)
+	} else {
+		var err error
+		if ts, err = g.pick(ctx, video, query); err != nil {
+			return nil, err
+		}
+	}
+	return g.ExtractBytes(ctx, video, ts)
+}
+
+// randomTimestamp is the plain single-random-frame choice.
+func (g *SmartGenerator) randomTimestamp(ctx context.Context, video string) float64 {
+	duration, err := g.Duration(ctx, video)
+	if err != nil {
+		duration = 0 // unknown: a safe fixed offset
+	}
+	rnd := g.Rand
+	if rnd == nil {
+		rnd = rand.Float64
+	}
+	return RandomTimestamp(duration, g.MinPercent, g.MaxPercent, rnd())
+}
+
+// pick chooses the timestamp of the best candidate frame.
+func (g *SmartGenerator) pick(ctx context.Context, video, query string) (float64, error) {
 	log := g.Log
 	if log == nil {
 		log = slog.Default()
@@ -37,9 +75,9 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 	duration, err := g.Duration(ctx, video)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return 0, ctx.Err()
 		}
-		return g.FFmpegGenerator.Generate(ctx, video, dest) // unknown duration: single safe frame
+		return g.randomTimestamp(ctx, video), nil // unknown duration: single safe frame
 	}
 	n := qualityOnlyCandidates
 	if g.ClipEndpoint != "" {
@@ -75,7 +113,7 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 
 	type cand struct {
@@ -100,7 +138,7 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 		}
 	}
 	if len(all) == 0 {
-		return g.FFmpegGenerator.Generate(ctx, video, dest)
+		return g.randomTimestamp(ctx, video), nil
 	}
 	pool := all // never skip an episode just because it is dark
 	if g.QualityFilter && len(good) > 0 {
@@ -112,10 +150,10 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 		for i, c := range pool {
 			jpegs[i] = c.img
 		}
-		scores, err := RankFrames(ctx, g.ClipEndpoint, EpisodeQuery(video), jpegs)
+		scores, err := RankFrames(ctx, g.ClipEndpoint, query, jpegs)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return 0, ctx.Err()
 			}
 			log.Warn("CLIP ranking failed, using quality score", "video", video, "error", err)
 		} else {
@@ -131,5 +169,5 @@ func (g *SmartGenerator) Generate(ctx context.Context, video, dest string) error
 	}
 	log.Debug("picked frame", "video", video, "timestamp", pool[best].ts, "score", pool[best].score,
 		"candidates", len(all), "acceptable", len(good))
-	return g.ExtractFrame(ctx, video, dest, pool[best].ts)
+	return pool[best].ts, nil
 }

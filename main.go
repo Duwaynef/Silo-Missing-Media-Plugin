@@ -4,11 +4,13 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"sync"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/webui"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -19,7 +21,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.3.1"
+var version = "0.4.0"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -68,30 +70,29 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 	s.mu.RUnlock()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 
-	if len(cfg.MediaPaths) == 0 {
-		log.Warn("no media_paths configured; nothing to do")
-		return &pluginv1.RunScheduledTaskResponse{}, nil
+	if cfg.APIKey == "" {
+		return nil, errors.New("no Silo API key configured; create an admin API key in Silo and set it in the plugin's Silo API settings")
 	}
-	var gen thumb.Generator
+	filler := &thumb.Filler{Config: cfg, Silo: silo.New(cfg.SiloOrigin, cfg.APIKey), Log: log}
 	if !cfg.DryRun {
 		tools, err := thumb.ResolveTools(cfg.FFmpegPath, cfg.FFprobePath)
 		if err != nil {
 			return nil, err
 		}
-		gen = &thumb.SmartGenerator{
+		filler.Frames = &thumb.SmartGenerator{
 			FFmpegGenerator: &thumb.FFmpegGenerator{Tools: tools, MinPercent: cfg.MinPercent, MaxPercent: cfg.MaxPercent},
 			QualityFilter:   cfg.QualityFilter, ClipEndpoint: cfg.ClipEndpoint, ClipCandidates: cfg.ClipCandidates, Log: log,
 		}
 	}
-	st, err := (&thumb.Scanner{Config: cfg, Gen: gen, Log: log}).Run(ctx)
-	log.Info("run finished", "scanned", st.Scanned, "skipped", st.Skipped, "created", st.Created,
-		"would_create", st.WouldMake, "failed", st.Failed, "missing_roots", st.MissingRoots, "limited", st.Limited)
+	st, err := filler.Run(ctx)
+	log.Info("run finished", "libraries", st.Libraries, "series", st.Series, "episodes_checked", st.Checked,
+		"already_had_still", st.HadStill, "uploaded", st.Uploaded, "would_upload", st.WouldMake, "failed", st.Failed, "limited", st.Limited)
 	if err != nil {
 		return nil, err
 	}
 	out, _ := structpb.NewStruct(map[string]any{
-		"scanned": st.Scanned, "skipped": st.Skipped, "created": st.Created,
-		"would_create": st.WouldMake, "failed": st.Failed,
+		"libraries": st.Libraries, "episodes_checked": st.Checked, "already_had_still": st.HadStill,
+		"uploaded": st.Uploaded, "would_upload": st.WouldMake, "failed": st.Failed,
 	})
 	return &pluginv1.RunScheduledTaskResponse{Output: out}, nil
 }

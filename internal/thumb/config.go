@@ -8,32 +8,32 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// DefaultThumbSuffix is the default sidecar suffix.
-const DefaultThumbSuffix = "-thumb.jpg"
+// DefaultSiloOrigin is the default Silo API origin.
+const DefaultSiloOrigin = "http://localhost:8080"
 
 // DefaultClipCandidates is the default number of candidate frames when CLIP is enabled.
 const DefaultClipCandidates = 18
 
 // Config is the parsed plugin configuration.
 type Config struct {
-	MediaPaths        []string
-	MinPercent        int
-	MaxPercent        int
-	ThumbSuffix       string
-	FFmpegPath        string
-	FFprobePath       string
-	MaxPerRun         int
-	DryRun            bool
-	OverwriteExisting bool
-	QualityFilter     bool   // skip dark / flat / blurry frames
-	ClipEndpoint      string // optional CLIP sidecar URL
-	ClipCandidates    int    // candidate frames scored when CLIP is on
-	LogLevel          slog.Level
+	SiloOrigin     string   // Silo API origin, e.g. http://localhost:8080
+	APIKey         string   // admin API key created in Silo
+	LibraryFilter  []string // library names or IDs; empty = every TV library
+	MinPercent     int
+	MaxPercent     int
+	FFmpegPath     string
+	FFprobePath    string
+	MaxPerRun      int
+	DryRun         bool
+	QualityFilter  bool   // skip dark / flat / blurry frames
+	ClipEndpoint   string // optional CLIP sidecar URL
+	ClipCandidates int    // candidate frames scored when CLIP is on
+	LogLevel       slog.Level
 }
 
 // DefaultConfig returns the documented defaults.
 func DefaultConfig() Config {
-	return Config{MinPercent: 20, MaxPercent: 75, ThumbSuffix: DefaultThumbSuffix, QualityFilter: true, ClipCandidates: DefaultClipCandidates, LogLevel: slog.LevelInfo}
+	return Config{SiloOrigin: DefaultSiloOrigin, MinPercent: 20, MaxPercent: 75, QualityFilter: true, ClipCandidates: DefaultClipCandidates, LogLevel: slog.LevelInfo}
 }
 
 // ParseEntries builds a Config from Silo config entries, applying defaults and
@@ -46,16 +46,18 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 		}
 		f := e.GetValue().GetFields()
 		switch e.GetKey() {
+		case "silo":
+			if o := strings.TrimSpace(str(f["api_origin"])); o != "" {
+				cfg.SiloOrigin = o
+			}
+			cfg.APIKey = strings.TrimSpace(str(f["api_key"]))
+			cfg.LibraryFilter = SplitList(str(f["library_filter"]))
 		case "thumbnails":
-			cfg.MediaPaths = SplitPaths(str(f["media_paths"]))
 			if v, ok := num(f["min_percent"]); ok {
 				cfg.MinPercent = v
 			}
 			if v, ok := num(f["max_percent"]); ok {
 				cfg.MaxPercent = v
-			}
-			if s := strings.TrimSpace(str(f["thumb_suffix"])); s != "" {
-				cfg.ThumbSuffix = s
 			}
 			cfg.FFmpegPath = strings.TrimSpace(str(f["ffmpeg_path"]))
 			cfg.FFprobePath = strings.TrimSpace(str(f["ffprobe_path"]))
@@ -63,7 +65,6 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 				cfg.MaxPerRun = v
 			}
 			cfg.DryRun = boolean(f["dry_run"])
-			cfg.OverwriteExisting = boolean(f["overwrite_existing"])
 			if v, ok := f["quality_filter"]; ok && v != nil {
 				cfg.QualityFilter = boolean(v)
 			}
@@ -91,8 +92,8 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 	return cfg
 }
 
-// SplitPaths splits comma- or newline-separated paths, trimming blanks.
-func SplitPaths(s string) []string {
+// SplitList splits a comma- or newline-separated list, trimming blanks.
+func SplitList(s string) []string {
 	var out []string
 	for _, p := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
 		if p = strings.TrimSpace(p); p != "" {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -38,8 +40,7 @@ func TestConfigSchemaValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok := map[string]any{"media_paths": "/mnt/tv", "min_percent": 20, "max_percent": 75, "thumb_suffix": "-thumb.jpg",
-		"max_per_run": 0, "dry_run": false, "overwrite_existing": false}
+	ok := map[string]any{"min_percent": 20, "max_percent": 75, "max_per_run": 0, "dry_run": false, "quality_filter": true}
 	if err := config.ValidateManifestGlobalValue(m, "thumbnails", ok); err != nil {
 		t.Errorf("valid config rejected: %v", err)
 	}
@@ -48,6 +49,12 @@ func TestConfigSchemaValidation(t *testing.T) {
 	}
 	if err := config.ValidateManifestGlobalValue(m, "thumbnails", map[string]any{"max_percent": 100}); err == nil {
 		t.Error("max_percent 100 should be rejected")
+	}
+	if err := config.ValidateManifestGlobalValue(m, "silo", map[string]any{"api_origin": "http://localhost:8080", "api_key": "sa_x", "library_filter": "TV"}); err != nil {
+		t.Errorf("valid silo config rejected: %v", err)
+	}
+	if err := config.ValidateManifestGlobalValue(m, "silo", map[string]any{"media_paths": "/x"}); err == nil {
+		t.Error("unknown silo key should be rejected")
 	}
 	if err := config.ValidateManifestGlobalValue(m, "logging", map[string]any{"level": "warn"}); err != nil {
 		t.Error(err)
@@ -62,23 +69,51 @@ func TestConfigureDefaultsAndParsing(t *testing.T) {
 	if err := s.configure(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if s.cfg.MinPercent != 20 || s.cfg.MaxPercent != 75 || s.cfg.ThumbSuffix != "-thumb.jpg" {
+	if s.cfg.MinPercent != 20 || s.cfg.MaxPercent != 75 || s.cfg.SiloOrigin != "http://localhost:8080" {
 		t.Errorf("defaults: %+v", s.cfg)
 	}
-	v, _ := structpb.NewStruct(map[string]any{"media_paths": "/a,/b", "dry_run": true})
-	_ = s.configure(context.Background(), []*pluginv1.ConfigEntry{{Key: "thumbnails", Value: v}})
-	if len(s.cfg.MediaPaths) != 2 || !s.cfg.DryRun {
+	v, _ := structpb.NewStruct(map[string]any{"dry_run": true})
+	sv, _ := structpb.NewStruct(map[string]any{"api_key": "sa_k", "library_filter": "TV,Anime"})
+	_ = s.configure(context.Background(), []*pluginv1.ConfigEntry{{Key: "thumbnails", Value: v}, {Key: "silo", Value: sv}})
+	if len(s.cfg.LibraryFilter) != 2 || s.cfg.APIKey != "sa_k" || !s.cfg.DryRun {
 		t.Errorf("parsed: %+v", s.cfg)
 	}
 }
 
 func TestRunDryRunAndUnknownTask(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/libraries":
+			_, _ = w.Write([]byte(`{"items":[{"id":"L","name":"TV","type":"series","enabled":true}]}`))
+		case "/api/v2/profiles":
+			_, _ = w.Write([]byte(`{"items":[{"id":"p","is_primary":true}]}`))
+		case "/api/v2/catalog":
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"s","title":"Show"}]}`))
+		case "/api/v2/catalog/series/s/seasons":
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"sn","season_number":1,"title":"S1","episode_count":1}]}`))
+		case "/api/v2/catalog/series/s/seasons/1/episodes":
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"e1","season_number":1,"episode_number":1,"title":"One"}]}`))
+		case "/api/v2/admin/items/e1/files":
+			_, _ = w.Write([]byte(`{"items":[{"file_path":"/tv/Show/one.mkv"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
 	s := &server{}
-	dir := t.TempDir()
-	v, _ := structpb.NewStruct(map[string]any{"media_paths": dir, "dry_run": true})
-	_ = s.configure(context.Background(), []*pluginv1.ConfigEntry{{Key: "thumbnails", Value: v}})
-	if _, err := s.Run(context.Background(), &pluginv1.RunScheduledTaskRequest{TaskKey: taskID}); err != nil {
+	if _, err := s.Run(context.Background(), &pluginv1.RunScheduledTaskRequest{TaskKey: taskID}); err == nil {
+		t.Error("missing API key should error")
+	}
+	v, _ := structpb.NewStruct(map[string]any{"dry_run": true})
+	sv, _ := structpb.NewStruct(map[string]any{"api_origin": srv.URL, "api_key": "sa_k"})
+	_ = s.configure(context.Background(), []*pluginv1.ConfigEntry{{Key: "thumbnails", Value: v}, {Key: "silo", Value: sv}})
+	resp, err := s.Run(context.Background(), &pluginv1.RunScheduledTaskRequest{TaskKey: taskID})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if got := resp.GetOutput().GetFields()["would_upload"].GetNumberValue(); got != 1 {
+		t.Errorf("would_upload = %v, output %v", got, resp.GetOutput())
 	}
 	if _, err := s.Run(context.Background(), &pluginv1.RunScheduledTaskRequest{TaskKey: "nope"}); err == nil {
 		t.Error("unknown task should error")
@@ -100,13 +135,12 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.3.1" {
+	if version != "0.4.0" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{
 		"/missing-media":              "GET",
 		"/missing-media/api/episodes": "GET",
-		"/missing-media/api/preview":  "POST",
 		"/missing-media/api/save":     "POST",
 		"/missing-media/api/probe":    "POST",
 		"/missing-media/api/frame":    "POST",

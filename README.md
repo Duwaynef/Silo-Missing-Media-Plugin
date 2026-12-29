@@ -1,19 +1,20 @@
 # Silo Missing Media
 
-A [Silo](https://github.com/Silo-Server/silo-server) scheduled-task plugin that fills **missing TV episode thumbnails**. For every episode video without a local thumbnail, it extracts a random frame from the middle of the episode with `ffmpeg` and saves it beside the video as `<episode basename>-thumb.jpg`. Silo reads that file natively when Local metadata / artwork is enabled.
+A [Silo](https://github.com/Silo-Server/silo-server) plugin that fills **missing TV episode stills**. Since **v0.4.0** it talks to Silo's `/api/v2` API directly: it asks Silo which episodes have no episode still, extracts a quality-checked frame with `ffmpeg`, and **uploads it to Silo** as the still. **No `-thumb.jpg` sidecar files are written to your media folders**, so `/mnt/user/data` can stay mounted read-only (`ro`).
 
 - Plugin ID: `community.silo-missing-media`
 - Task: `fill-missing-episode-thumbs` (`scheduled_task.v1`, default: daily at 04:00)
 - Platforms: `linux/amd64`, `linux/arm64`
 
-## How it works
+## How it works (v0.4.0)
 
-1. Walks each configured media path (missing roots are skipped with a warning).
-2. Skips hidden files/folders and `extras`, `featurettes`, `trailers`, `sample`, `.trickplay`, `@eaDir`, etc.
-3. Considers `.mkv .mp4 .m4v .avi .mov .ts .webm .wmv`.
-4. Skips an episode if `<base>-thumb.{jpg,jpeg,png,webp,tbn,gif}` or `<base>.{jpg,jpeg,png,webp,tbn,gif}` already exists (unless *Overwrite existing* is on).
-5. Reads the duration with `ffprobe`, picks a random time between `min_percent` and `max_percent`, extracts one frame to a temp file in the same folder and renames it into place, so partial files are never left behind. If the duration is unreadable it falls back to 10 s.
-6. Stops cleanly when Silo cancels the task.
+1. In Silo create an **admin API key** and paste it into the plugin's **Silo API → API key** setting (and set **Silo API origin**, default `http://localhost:8080`).
+2. The task lists your TV libraries (`GET /api/v2/libraries`), their series (`GET /api/v2/catalog?type=series`), seasons and episodes (`GET /api/v2/catalog/series/{id}/seasons[/{num}/episodes]`).
+3. An episode counts as *having a still* only when Silo reports a `still_url` that is a real episode still (`still_is_episode_still` is not `false`). Series artwork used as a fallback counts as missing.
+4. For each missing episode it asks Silo for the file path (`GET /api/v2/admin/items/{id}/files`), picks the best frame (quality filter and optional CLIP ranking, using the real show and episode title) and uploads it with `POST /api/v2/admin/items/{id}/images/upload` (`type=still`).
+5. It logs a summary (libraries, episodes checked, already had a still, uploaded, failed) and stops cleanly when Silo cancels the task.
+
+The plugin still needs to **read** the episode files at the paths Silo reports (read-only is fine). Nothing is ever written next to the media.
 
 ## FFmpeg
 
@@ -27,7 +28,7 @@ ffmpeg is **not** bundled in the plugin. Lookup order (ffmpeg and ffprobe separa
 
 ## Unraid / Docker
 
-The plugin writes next to your media, so Silo's container needs **write** access. If you mounted `/mnt/user/data` as `ro`, change it to `rw`. Set `media_paths` to the path *as seen inside the Silo container* (e.g. `/mnt/user/data/tv`).
+Mount your media into Silo's container **read-only** (`ro`); the plugin never writes there. The plugin reaches Silo's API at **Silo API origin** (the default `http://localhost:8080` works when the plugin runs inside the Silo container).
 
 ## Quick Install (Custom Repository)
 
@@ -47,7 +48,7 @@ The plugin then appears in the plugin list and can be installed from there. `ind
 
 ## Missing Media picker (admin UI)
 
-After installing, open **Missing Media** in Silo's admin navigation. Search episodes, optionally tick **Missing thumbs only**, click an episode and pick a **3×3 / 4×4 / 5×5** grid of random frames. Click any frame to save it as `<episode>-thumb.jpg` (this also overrides an existing thumbnail). **New random set** re-rolls the frames and **Refresh** rescans your folders (the list is cached for 2 minutes). On slow disks a large grid may return only the frames that finished in time; click **New random set** for more.
+After installing, open **Missing Media** in Silo's admin navigation. The list comes from Silo's API and shows `SxxExx · Title` with the show underneath and a **Missing** / **Has still** badge; **Missing stills only** is ticked by default. Search by show, episode title or `S01E02`. Click an episode and pick a **3×3 / 4×4 / 5×5** grid of random frames: they appear one by one as ffmpeg finishes each, so even slow disks never hit Silo's 10-second proxy limit. Click a frame to upload it to Silo as the still. **New random set** re-rolls, **Refresh** re-reads Silo (the list is cached for 2 minutes and a large library loads in the background with a progress note).
 
 ## Smarter frame choice
 
@@ -58,31 +59,35 @@ After installing, open **Missing Media** in Silo's admin navigation. Search epis
 
 Plugin logs go to Silo's container log: `docker logs Silo`, or on Unraid **Docker → Silo → Logs**.
 
-## Provider priority
-
-Generated thumbnails are a fallback. If you want official images to win automatically, set **Provider Priority** so **TVDB / TMDB** sit above **Local metadata**.
-
 ## Installation (manual)
 
 1. Download `plugin-linux-amd64` (or `-arm64`) and `checksums.txt` from the latest GitHub Release.
 2. Install the plugin in Silo's admin plugin page using the binary matching your platform.
-3. Open the plugin settings, set **Media paths**, and enable Local metadata / artwork on the TV library.
-4. Try **Dry run** first, then run the task `Fill missing episode thumbnails` from Silo's scheduled tasks (or wait for the schedule). Refresh the library afterwards so Silo picks up the new images.
+3. Open the plugin settings, set the **Silo API** group (API key, origin).
+4. Try **Dry run** first, then run the task `Fill missing episode stills` from Silo's scheduled tasks (or wait for the schedule).
 
 ## Configuration
+
+Settings group **Silo API** (`silo`):
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `api_origin` | `http://localhost:8080` | Where the plugin reaches Silo |
+| `api_key` | empty | Admin API key created in Silo (secret, required) |
+| `library_filter` | empty | Comma-separated library names or IDs; empty = all TV libraries |
 
 Settings group **Episode thumbnails** (`thumbnails`):
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `media_paths` | empty | Comma- or newline-separated root directories |
 | `min_percent` | `20` | 1–95 |
 | `max_percent` | `75` | 5–99 (raised to `min_percent` if lower) |
-| `thumb_suffix` | `-thumb.jpg` | Appended to the episode base name |
-| `ffmpeg_path` / `ffprobe_path` | empty | Optional overrides |
+| `quality_filter` | `true` | Skip dark, flat or blurry frames |
+| `clip_endpoint` | empty | Optional CLIP sidecar URL |
+| `clip_candidates` | `18` | 9–48 frames ranked per episode when CLIP is on |
+| `ffmpeg_path` / `ffprobe_path` | empty | Optional overrides (auto-detected) |
 | `max_per_run` | `0` | 0 = unlimited |
-| `dry_run` | `false` | Log only, write nothing |
-| `overwrite_existing` | `false` | Regenerate even if a sidecar exists |
+| `dry_run` | `false` | Log only; no ffmpeg run, nothing uploaded |
 
 Settings group **Plugin logging** (`logging`): `level` = `debug|info|warn|error` (default `info`).
 

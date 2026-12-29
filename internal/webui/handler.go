@@ -15,13 +15,15 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
-	"path/filepath"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httproute"
@@ -35,7 +37,6 @@ var indexHTML string
 const (
 	PagePath     = "/missing-media"
 	EpisodesPath = "/missing-media/api/episodes"
-	PreviewPath  = "/missing-media/api/preview"
 	SavePath     = "/missing-media/api/save"
 	ProbePath    = "/missing-media/api/probe"
 	FramePath    = "/missing-media/api/frame"
@@ -43,18 +44,15 @@ const (
 )
 
 const (
-	maxEpisodes      = 5000
-	previewWorkers   = 6
 	previewFrameTime = 30 * time.Second
-	defaultBudget    = 8 * time.Second
 	defaultCacheTTL  = 2 * time.Minute
-	deadlineMargin   = 2 * time.Second
-	clipTimeout      = 4 * time.Second
-	hardDeadline     = 9 * time.Second
+	defaultListWait  = 7 * time.Second
+	crawlTimeout     = 15 * time.Minute
 	maxBody          = 64 << 10
 	maxRankBody      = 16 << 20
 	maxRankImages    = 25
 	rankTimeout      = 7 * time.Second
+	maxIDLen         = 200
 )
 
 // Handler implements the plugin's HTTP routes.
@@ -65,23 +63,47 @@ type Handler struct {
 	Tools func(thumb.Config) (thumb.Tools, error)
 	// Rand returns a float in [0,1); defaults to math/rand/v2.
 	Rand func() float64
-
-	// PreviewBudget bounds how long a preview batch may run before it returns
-	// the frames finished so far (default 8s; shortened to stay 2s inside the
-	// request deadline when there is one).
-	PreviewBudget time.Duration
 	// CacheTTL is how long the episode list is cached (default 2 minutes;
 	// negative disables caching).
 	CacheTTL time.Duration
+	// ListWait is how long GET episodes waits for a crawl before answering
+	// "loading" (default 7s, shortened to stay 2s inside the request deadline).
+	ListWait time.Duration
 
 	mu   sync.Mutex
 	csrf map[int]string
 
-	cacheMu   sync.Mutex
-	cacheKey  string
-	cacheAt   time.Time
-	cacheEps  []thumb.Episode
-	cacheTrnc bool
+	clientMu  sync.Mutex
+	client    *silo.Client
+	clientKey string
+
+	cacheMu sync.Mutex
+	cur     *episodeLoad
+
+	pathMu sync.Mutex
+	paths  map[string]string
+}
+
+// episodeLoad is one (possibly still running) crawl of Silo's episodes.
+type episodeLoad struct {
+	key   string
+	ready chan struct{}
+	at    time.Time
+
+	done, total atomic.Int64
+	eps         []silo.Episode
+	byID        map[string]*silo.Episode
+	warnings    int
+	err         error
+}
+
+func (l *episodeLoad) finished() bool {
+	select {
+	case <-l.ready:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *Handler) cacheTTL() time.Duration {
@@ -91,35 +113,96 @@ func (h *Handler) cacheTTL() time.Duration {
 	return h.CacheTTL
 }
 
-func (h *Handler) invalidateCache() {
-	h.cacheMu.Lock()
-	h.cacheEps, h.cacheKey = nil, ""
-	h.cacheMu.Unlock()
+func (h *Handler) siloClient(cfg thumb.Config) *silo.Client {
+	k := cfg.SiloOrigin + "\n" + cfg.APIKey
+	h.clientMu.Lock()
+	defer h.clientMu.Unlock()
+	if h.client == nil || h.clientKey != k {
+		h.client, h.clientKey = silo.New(cfg.SiloOrigin, cfg.APIKey), k
+	}
+	return h.client
 }
 
-func (h *Handler) listEpisodes(ctx context.Context, cfg thumb.Config, refresh bool) ([]thumb.Episode, bool, bool, error) {
-	key := strings.Join(cfg.MediaPaths, "\n")
+func loadKey(cfg thumb.Config) string {
+	return cfg.SiloOrigin + "\n" + cfg.APIKey + "\n" + strings.Join(cfg.LibraryFilter, "\n")
+}
+
+// ensureLoad returns the current crawl for cfg, starting one when there is
+// none, the cache is stale, or refresh is set. A failed crawl is handed out
+// once and then forgotten so the next call retries.
+func (h *Handler) ensureLoad(cfg thumb.Config, refresh bool) *episodeLoad {
+	key := loadKey(cfg)
 	ttl := h.cacheTTL()
 	h.cacheMu.Lock()
-	if !refresh && ttl > 0 && h.cacheEps != nil && h.cacheKey == key && time.Since(h.cacheAt) < ttl {
-		eps, trunc := h.cacheEps, h.cacheTrnc
-		h.cacheMu.Unlock()
-		return eps, trunc, true, nil
+	defer h.cacheMu.Unlock()
+	if l := h.cur; l != nil && l.key == key {
+		switch {
+		case !l.finished():
+			return l // a refresh while a crawl runs just shares it
+		case l.err != nil:
+			h.cur = nil
+			return l
+		case !refresh && ttl > 0 && time.Since(l.at) < ttl:
+			return l
+		}
 	}
-	h.cacheMu.Unlock()
-	eps, trunc, err := thumb.ListEpisodes(ctx, cfg, maxEpisodes)
-	if err != nil {
-		return nil, false, false, err
+	l := &episodeLoad{key: key, ready: make(chan struct{})}
+	h.cur = l
+	client := h.siloClient(cfg)
+	go func() {
+		defer close(l.ready)
+		ctx, cancel := context.WithTimeout(context.Background(), crawlTimeout)
+		defer cancel()
+		crawl, errs, err := client.ListAllEpisodes(ctx, cfg.LibraryFilter, func(d, t int) {
+			l.done.Store(int64(d))
+			l.total.Store(int64(t))
+		})
+		l.at = time.Now()
+		if err != nil {
+			l.err = err
+			return
+		}
+		l.warnings = len(errs)
+		l.eps = crawl.Episodes
+		sort.SliceStable(l.eps, func(a, b int) bool {
+			x, y := l.eps[a], l.eps[b]
+			if x.SeriesTitle != y.SeriesTitle {
+				return strings.ToLower(x.SeriesTitle) < strings.ToLower(y.SeriesTitle)
+			}
+			if x.SeasonNumber != y.SeasonNumber {
+				return x.SeasonNumber < y.SeasonNumber
+			}
+			return x.EpisodeNumber < y.EpisodeNumber
+		})
+		l.byID = make(map[string]*silo.Episode, len(l.eps))
+		for i := range l.eps {
+			l.byID[l.eps[i].ContentID] = &l.eps[i]
+		}
+	}()
+	return l
+}
+
+// markHasStill flips the cached episode after a successful upload so the list
+// stays accurate without re-crawling Silo.
+func (h *Handler) markHasStill(contentID string) {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if l := h.cur; l != nil && l.finished() && l.err == nil {
+		if ep := l.byID[contentID]; ep != nil {
+			ep.HasEpisodeStill = true
+		}
 	}
-	if eps == nil {
-		eps = []thumb.Episode{}
+}
+
+func (h *Handler) episodeMeta(contentID string) (silo.Episode, bool) {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if l := h.cur; l != nil && l.finished() && l.err == nil {
+		if ep := l.byID[contentID]; ep != nil {
+			return *ep, true
+		}
 	}
-	if ttl > 0 {
-		h.cacheMu.Lock()
-		h.cacheKey, h.cacheAt, h.cacheEps, h.cacheTrnc = key, time.Now(), eps, trunc
-		h.cacheMu.Unlock()
-	}
-	return eps, trunc, false, nil
+	return silo.Episode{}, false
 }
 
 type apiError struct {
@@ -145,8 +228,6 @@ func (h *Handler) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) *
 		return h.page(viewer)
 	case method == http.MethodGet && path == EpisodesPath:
 		return h.episodes(ctx, req)
-	case method == http.MethodPost && path == PreviewPath:
-		return h.preview(ctx, req.GetBody())
 	case method == http.MethodPost && path == ProbePath:
 		return h.probe(ctx, req.GetBody())
 	case method == http.MethodPost && path == FramePath:
@@ -238,76 +319,128 @@ func queryValue(req *pluginv1.HandleHTTPRequest, key string) string {
 	return v.GetStringValue()
 }
 
+type apiEpisode struct {
+	ContentID     string `json:"content_id"`
+	SeriesTitle   string `json:"series_title"`
+	SeasonNumber  int    `json:"season_number"`
+	EpisodeNumber int    `json:"episode_number"`
+	Title         string `json:"title"`
+	HasStill      bool   `json:"has_still"`
+	StillURL      string `json:"still_url"`
+	ClipQuery     string `json:"clip_query"`
+}
+
 type episodesResponse struct {
-	Episodes   []thumb.Episode `json:"episodes"`
-	Total      int             `json:"total"`
-	Missing    int             `json:"missing"`
-	Truncated  bool            `json:"truncated"`
-	Configured bool            `json:"configured"`
-	Cached     bool            `json:"cached"`
+	Episodes   []apiEpisode `json:"episodes"`
+	Total      int          `json:"total"`
+	Missing    int          `json:"missing"`
+	Configured bool         `json:"configured"`
+	Loading    bool         `json:"loading,omitempty"`
+	Progress   string       `json:"progress,omitempty"`
+	Warnings   int          `json:"warnings,omitempty"`
+	Message    string       `json:"message,omitempty"`
 }
 
 func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
 	cfg := h.config()
-	if len(cfg.MediaPaths) == 0 {
-		return jsonResp(http.StatusOK, episodesResponse{Episodes: []thumb.Episode{}, Configured: false})
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return jsonResp(http.StatusOK, episodesResponse{Episodes: []apiEpisode{}, Configured: false,
+			Message: "Set your Silo API key in Missing Media plugin settings to load episodes."})
 	}
 	refresh := queryValue(req, "refresh")
-	all, truncated, cached, err := h.listEpisodes(ctx, cfg, refresh == "1" || strings.EqualFold(refresh, "true"))
-	if err != nil {
-		return jsonResp(http.StatusInternalServerError, apiError{"scan failed: " + err.Error()})
+	l := h.ensureLoad(cfg, refresh == "1" || strings.EqualFold(refresh, "true"))
+	wait := h.ListWait
+	if wait <= 0 {
+		wait = defaultListWait
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		wait = min(wait, max(time.Until(dl)-2*time.Second, 200*time.Millisecond))
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-l.ready:
+	case <-timer.C:
+	case <-ctx.Done():
+		return jsonResp(http.StatusRequestTimeout, apiError{"request cancelled"})
+	}
+	if !l.finished() {
+		return jsonResp(http.StatusOK, episodesResponse{Episodes: []apiEpisode{}, Configured: true, Loading: true,
+			Progress: fmt.Sprintf("%d/%d series", l.done.Load(), l.total.Load())})
+	}
+	if l.err != nil {
+		return jsonResp(http.StatusBadGateway, apiError{"could not load episodes from Silo: " + l.err.Error()})
 	}
 	q := strings.ToLower(strings.TrimSpace(queryValue(req, "q")))
 	missingOnly := strings.EqualFold(queryValue(req, "missing_only"), "true")
-	out := make([]thumb.Episode, 0, len(all))
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	out := make([]apiEpisode, 0, len(l.eps))
 	missing := 0
-	for _, ep := range all {
-		if q != "" && !strings.Contains(strings.ToLower(ep.Show+"/"+ep.Filename), q) {
-			continue
+	for _, ep := range l.eps {
+		if q != "" {
+			code := strings.ToLower(fmt.Sprintf("s%02de%02d", ep.SeasonNumber, ep.EpisodeNumber))
+			if !strings.Contains(strings.ToLower(ep.SeriesTitle), q) && !strings.Contains(strings.ToLower(ep.Title), q) && !strings.Contains(code, q) &&
+				!strings.Contains(strings.ToLower(ep.SeriesTitle+" "+code), q) {
+				continue
+			}
 		}
-		if !ep.HasThumb {
+		if !ep.HasEpisodeStill {
 			missing++
 		} else if missingOnly {
 			continue
 		}
-		out = append(out, ep)
+		out = append(out, apiEpisode{ContentID: ep.ContentID, SeriesTitle: ep.SeriesTitle, SeasonNumber: ep.SeasonNumber,
+			EpisodeNumber: ep.EpisodeNumber, Title: ep.Title, HasStill: ep.HasEpisodeStill, StillURL: ep.StillURL,
+			ClipQuery: thumb.ClipQuery(ep.SeriesTitle, ep.Title)})
 	}
-	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Truncated: truncated, Configured: true, Cached: cached})
+	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings})
 }
 
-// ResolveVideo validates that videoPath, after Clean and EvalSymlinks, is a
-// video file strictly inside one of the media roots and returns its resolved
-// path.
-func ResolveVideo(videoPath string, roots []string) (string, error) {
-	if strings.TrimSpace(videoPath) == "" || strings.ContainsRune(videoPath, 0) {
-		return "", errors.New("video_path is required")
+// validContentID rejects ids that could not be a Silo content id.
+func validContentID(id string) error {
+	if id == "" || len(id) > maxIDLen || strings.ContainsAny(id, "/\\\x00?#") || strings.Contains(id, "..") {
+		return errors.New("content_id is invalid")
 	}
-	clean := filepath.Clean(videoPath)
-	if !filepath.IsAbs(clean) {
-		return "", errors.New("video_path must be an absolute path")
+	return nil
+}
+
+// videoPath resolves (and caches) the local file path Silo has for an item.
+// It is looked up lazily, only when an episode is opened.
+func (h *Handler) videoPath(ctx context.Context, cfg thumb.Config, contentID string) (string, *pluginv1.HandleHTTPResponse) {
+	if err := validContentID(contentID); err != nil {
+		return "", jsonResp(http.StatusBadRequest, apiError{err.Error()})
 	}
-	if !thumb.IsVideo(clean) {
-		return "", errors.New("video_path is not a supported video file")
-	}
-	real, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return "", errors.New("video file not found")
-	}
-	if !thumb.IsVideo(real) {
-		return "", errors.New("video_path is not a supported video file")
-	}
-	for _, root := range roots {
-		rr, err := filepath.EvalSymlinks(filepath.Clean(root))
-		if err != nil {
-			continue
+	h.pathMu.Lock()
+	p := h.paths[contentID]
+	h.pathMu.Unlock()
+	if p == "" {
+		var err error
+		if p, err = h.siloClient(cfg).GetItemFilePath(ctx, contentID); err != nil {
+			status := http.StatusBadGateway
+			var ae *silo.APIError
+			if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+				status = http.StatusNotFound
+			}
+			return "", jsonResp(status, apiError{err.Error()})
 		}
-		rel, err := filepath.Rel(rr, real)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		return real, nil
 	}
-	return "", errors.New("video_path is outside the configured media paths")
+	if !thumb.IsVideo(p) {
+		return "", jsonResp(http.StatusBadGateway, apiError{"Silo returned a file that is not a supported video"})
+	}
+	if info, err := os.Stat(p); err != nil || !info.Mode().IsRegular() {
+		h.pathMu.Lock()
+		delete(h.paths, contentID)
+		h.pathMu.Unlock()
+		return "", jsonResp(http.StatusBadGateway, apiError{"the plugin cannot read " + p + "; make sure that path is mounted into the Silo container"})
+	}
+	h.pathMu.Lock()
+	if h.paths == nil {
+		h.paths = map[string]string{}
+	}
+	h.paths[contentID] = p
+	h.pathMu.Unlock()
+	return p, nil
 }
 
 // GridSize validates a requested grid. 0 defaults to 3; 3/4/5 (or the cell
@@ -324,26 +457,9 @@ func GridSize(n int) (int, error) {
 	return 0, errors.New("grid must be 3, 4 or 5")
 }
 
-type previewRequest struct {
-	VideoPath string `json:"video_path"`
+type probeRequest struct {
+	ContentID string `json:"content_id"`
 	Grid      int    `json:"grid"`
-}
-
-type previewFrame struct {
-	Timestamp    float64 `json:"timestamp"`
-	Label        string  `json:"label"`
-	ImageDataURL string  `json:"image_data_url"`
-	Score        float64 `json:"score"`
-}
-
-type previewResponse struct {
-	VideoPath string         `json:"video_path"`
-	Duration  float64        `json:"duration"`
-	Frames    []previewFrame `json:"frames"`
-	Partial   bool           `json:"partial,omitempty"`
-	ClipUsed  bool           `json:"clip_used"`
-	ClipQuery string         `json:"clip_query,omitempty"`
-	ClipError string         `json:"clip_error,omitempty"`
 }
 
 func decode(body []byte, v any) error {
@@ -362,152 +478,6 @@ func (h *Handler) generator(cfg thumb.Config) (*thumb.FFmpegGenerator, *pluginv1
 		return nil, jsonResp(http.StatusServiceUnavailable, apiError{err.Error()})
 	}
 	return &thumb.FFmpegGenerator{Tools: tools, MinPercent: cfg.MinPercent, MaxPercent: cfg.MaxPercent}, nil
-}
-
-func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
-	var req previewRequest
-	if err := decode(body, &req); err != nil {
-		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
-	}
-	edge, err := GridSize(req.Grid)
-	if err != nil {
-		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
-	}
-	cfg := h.config()
-	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
-	if err != nil {
-		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
-	}
-	gen, bad := h.generator(cfg)
-	if bad != nil {
-		return bad
-	}
-	duration, err := gen.Duration(ctx, video)
-	if err != nil || duration <= 0 {
-		return jsonResp(http.StatusBadGateway, apiError{"could not read the video duration (is ffprobe working?)"})
-	}
-
-	n := edge * edge
-	tss := h.timestamps(cfg, duration, n)
-	start := time.Now()
-	frames := make([]previewFrame, n)
-	raw := make([][]byte, n)
-	for i := range frames {
-		frames[i].Timestamp = tss[i]
-		frames[i].Label = FormatLabel(tss[i])
-	}
-
-	budget := h.PreviewBudget
-	if budget <= 0 {
-		budget = defaultBudget
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		if left := time.Until(dl) - deadlineMargin; left < budget {
-			budget = max(left, 500*time.Millisecond)
-		}
-	}
-	bctx, bcancel := context.WithTimeout(ctx, budget)
-	defer bcancel()
-	gctx, cancel := context.WithCancel(bctx)
-	defer cancel()
-	sem := make(chan struct{}, previewWorkers)
-	var wg sync.WaitGroup
-	var errOnce sync.Once
-	var firstErr error
-	for i := range frames {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-gctx.Done():
-				return
-			}
-			fctx, fcancel := context.WithTimeout(gctx, previewFrameTime)
-			defer fcancel()
-			img, err := gen.PreviewFrame(fctx, video, frames[i].Timestamp)
-			if err != nil {
-				if gctx.Err() == nil { // a real failure, not the soft deadline
-					errOnce.Do(func() { firstErr = err; cancel() })
-				}
-				return
-			}
-			raw[i] = img
-			frames[i].ImageDataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img)
-		}()
-	}
-	wg.Wait()
-	if ctx.Err() != nil {
-		return jsonResp(http.StatusRequestTimeout, apiError{"request cancelled"})
-	}
-	if firstErr != nil {
-		return jsonResp(http.StatusBadGateway, apiError{"preview failed: " + firstErr.Error()})
-	}
-	type item struct {
-		f   previewFrame
-		raw []byte
-		acc bool
-	}
-	var items []item
-	for i, f := range frames {
-		if f.ImageDataURL == "" {
-			continue
-		}
-		it := item{f: f, raw: raw[i]}
-		if q, err := thumb.ScoreJPEG(raw[i]); err == nil {
-			it.f.Score, it.acc = q.Score, q.Acceptable
-		}
-		items = append(items, it)
-	}
-	if len(items) == 0 {
-		return jsonResp(http.StatusGatewayTimeout, apiError{"no preview frame finished in time; the storage may be spinning up or slow, try again"})
-	}
-	resp := previewResponse{VideoPath: filepath.Clean(req.VideoPath), Duration: duration, Partial: len(items) < len(frames)}
-
-	if cfg.ClipEndpoint != "" {
-		query := thumb.EpisodeQuery(video)
-		resp.ClipQuery = query
-		hardEnd := start.Add(hardDeadline)
-		if dl, ok := ctx.Deadline(); ok && dl.Before(hardEnd) {
-			hardEnd = dl
-		}
-		timeout := min(clipTimeout, time.Until(hardEnd)-300*time.Millisecond)
-		if timeout < 300*time.Millisecond {
-			resp.ClipError = "no time left to rank frames with CLIP"
-		} else {
-			cctx, ccancel := context.WithTimeout(ctx, timeout)
-			jpegs := make([][]byte, len(items))
-			for i, it := range items {
-				jpegs[i] = it.raw
-			}
-			scores, err := thumb.RankFrames(cctx, cfg.ClipEndpoint, query, jpegs)
-			ccancel()
-			if err != nil {
-				resp.ClipError = err.Error()
-			} else {
-				resp.ClipUsed = true
-				for i := range items {
-					items[i].f.Score = scores[i]
-				}
-				sort.SliceStable(items, func(a, b int) bool { return items[a].f.Score > items[b].f.Score })
-			}
-		}
-	}
-	if !resp.ClipUsed && cfg.QualityFilter {
-		// Best-looking frames first; unacceptable ones sink. Stable, so ties stay chronological.
-		sort.SliceStable(items, func(a, b int) bool {
-			if items[a].acc != items[b].acc {
-				return items[a].acc
-			}
-			return items[a].f.Score > items[b].f.Score
-		})
-	}
-	resp.Frames = make([]previewFrame, len(items))
-	for i, it := range items {
-		resp.Frames[i] = it.f
-	}
-	return jsonResp(http.StatusOK, resp)
 }
 
 // timestamps returns n random points, one inside each of n equal slices of
@@ -532,7 +502,7 @@ func (h *Handler) timestamps(cfg thumb.Config, duration float64, n int) []float6
 }
 
 type probeResponse struct {
-	VideoPath   string    `json:"video_path"`
+	ContentID   string    `json:"content_id"`
 	Duration    float64   `json:"duration"`
 	Timestamps  []float64 `json:"timestamps"`
 	ClipQuery   string    `json:"clip_query"`
@@ -540,7 +510,7 @@ type probeResponse struct {
 }
 
 func (h *Handler) probe(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
-	var req previewRequest
+	var req probeRequest
 	if err := decode(body, &req); err != nil {
 		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
 	}
@@ -549,9 +519,9 @@ func (h *Handler) probe(ctx context.Context, body []byte) *pluginv1.HandleHTTPRe
 		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
 	}
 	cfg := h.config()
-	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
-	if err != nil {
-		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	video, bad := h.videoPath(ctx, cfg, req.ContentID)
+	if bad != nil {
+		return bad
 	}
 	gen, bad := h.generator(cfg)
 	if bad != nil {
@@ -561,17 +531,18 @@ func (h *Handler) probe(ctx context.Context, body []byte) *pluginv1.HandleHTTPRe
 	if err != nil || duration <= 0 {
 		return jsonResp(http.StatusBadGateway, apiError{"could not read the video duration (is ffprobe working?)"})
 	}
+	query := thumb.EpisodeQuery(video)
+	if ep, ok := h.episodeMeta(req.ContentID); ok {
+		query = thumb.ClipQuery(ep.SeriesTitle, ep.Title)
+	}
 	return jsonResp(http.StatusOK, probeResponse{
-		VideoPath:   filepath.Clean(req.VideoPath),
-		Duration:    duration,
-		Timestamps:  h.timestamps(cfg, duration, edge*edge),
-		ClipQuery:   thumb.EpisodeQuery(video),
-		ClipEnabled: cfg.ClipEndpoint != "",
+		ContentID: req.ContentID, Duration: duration, Timestamps: h.timestamps(cfg, duration, edge*edge),
+		ClipQuery: query, ClipEnabled: cfg.ClipEndpoint != "",
 	})
 }
 
 type frameRequest struct {
-	VideoPath string   `json:"video_path"`
+	ContentID string   `json:"content_id"`
 	Timestamp *float64 `json:"timestamp"`
 }
 
@@ -592,9 +563,9 @@ func (h *Handler) frame(ctx context.Context, body []byte) *pluginv1.HandleHTTPRe
 		return jsonResp(http.StatusBadRequest, apiError{"timestamp must be a non-negative number"})
 	}
 	cfg := h.config()
-	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
-	if err != nil {
-		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	video, bad := h.videoPath(ctx, cfg, req.ContentID)
+	if bad != nil {
+		return bad
 	}
 	gen, bad := h.generator(cfg)
 	if bad != nil {
@@ -688,14 +659,15 @@ func FormatLabel(sec float64) string {
 }
 
 type saveRequest struct {
-	VideoPath string   `json:"video_path"`
+	ContentID string   `json:"content_id"`
 	Timestamp *float64 `json:"timestamp"`
 }
 
 type saveResponse struct {
 	OK        bool    `json:"ok"`
-	ThumbPath string  `json:"thumb_path"`
+	ContentID string  `json:"content_id"`
 	Timestamp float64 `json:"timestamp"`
+	ImageURL  string  `json:"image_url,omitempty"`
 }
 
 func (h *Handler) save(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
@@ -707,20 +679,24 @@ func (h *Handler) save(ctx context.Context, body []byte) *pluginv1.HandleHTTPRes
 		return jsonResp(http.StatusBadRequest, apiError{"timestamp must be a non-negative number"})
 	}
 	cfg := h.config()
-	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
-	if err != nil {
-		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	video, bad := h.videoPath(ctx, cfg, req.ContentID)
+	if bad != nil {
+		return bad
 	}
 	gen, bad := h.generator(cfg)
 	if bad != nil {
 		return bad
 	}
-	dest := thumb.ThumbPath(video, cfg.ThumbSuffix)
-	if err := gen.ExtractFrame(ctx, video, dest, *req.Timestamp); err != nil {
-		return jsonResp(http.StatusInternalServerError, apiError{"could not save thumbnail: " + err.Error()})
+	img, err := gen.ExtractBytes(ctx, video, *req.Timestamp)
+	if err != nil {
+		return jsonResp(http.StatusInternalServerError, apiError{"could not extract the frame: " + err.Error()})
 	}
-	h.invalidateCache()
-	return jsonResp(http.StatusOK, saveResponse{OK: true, ThumbPath: dest, Timestamp: *req.Timestamp})
+	applied, err := h.siloClient(cfg).UploadStill(ctx, req.ContentID, img)
+	if err != nil {
+		return jsonResp(http.StatusBadGateway, apiError{"could not upload the still to Silo: " + err.Error()})
+	}
+	h.markHasStill(req.ContentID)
+	return jsonResp(http.StatusOK, saveResponse{OK: true, ContentID: req.ContentID, Timestamp: *req.Timestamp, ImageURL: applied.ImageURL})
 }
 
 func jsonResp(status int, v any) *pluginv1.HandleHTTPResponse {

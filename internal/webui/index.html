@@ -49,14 +49,14 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 </style>
 </head>
 <body>
-<header><a id="back-link" href="/admin/plugins" target="_top" hidden>← Back to Silo</a><h1>Missing Media</h1><p>Pick the thumbnail frame for each episode.</p></header>
+<header><a id="back-link" href="/admin/plugins" target="_top" hidden>← Back to Silo</a><h1>Missing Media</h1><p>Pick the still frame for each episode. Stills are uploaded straight to Silo.</p></header>
 <main>
 <section class="panel">
   <div class="row">
-    <input id="q" type="search" placeholder="Search episodes (e.g. Molly)" autocomplete="off">
+    <input id="q" type="search" placeholder="Search show, episode or S01E02" autocomplete="off">
     <button id="refresh" type="button">Refresh</button>
   </div>
-  <div class="row"><label class="chk"><input id="missing" type="checkbox"> Missing thumbs only</label></div>
+  <div class="row"><label class="chk"><input id="missing" type="checkbox" checked> Missing stills only</label></div>
   <p id="count" aria-live="polite"></p>
   <ul id="list"></ul>
 </section>
@@ -79,7 +79,7 @@ const csrf = document.documentElement.dataset.csrfToken || "";
 const base = location.pathname.slice(0, location.pathname.lastIndexOf("/missing-media")) + "/missing-media";
 const $ = id => document.getElementById(id);
 if (window.self === window.top) $("back-link").hidden = false;
-let episodes = [], current = null, loadId = 0, listToken = 0, aborter = null;
+let episodes = [], current = null, loadId = 0, listToken = 0, aborter = null, pollTimer = null;
 
 async function api(path, opts) {
   const res = await fetch(base + path, opts);
@@ -93,10 +93,12 @@ async function api(path, opts) {
   return data;
 }
 const post = (path, body, signal) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...body, csrf_token: csrf}), signal});
+const epCode = ep => "S" + String(ep.season_number).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
 function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || ""; s.className = cls || ""; }
 
 async function loadList(force) {
   const my = ++listToken;
+  clearTimeout(pollTimer);
   $("count").textContent = "Loading…";
   const params = new URLSearchParams({q: $("q").value.trim(), missing_only: $("missing").checked ? "true" : "false"});
   if (force) params.set("refresh", "1");
@@ -105,10 +107,17 @@ async function loadList(force) {
     if (my !== listToken) return;
     episodes = d.episodes || [];
     if (!d.configured) {
-      $("count").textContent = "No media paths configured. Set “Media paths” in the plugin settings, then refresh.";
-      renderList(); return;
+      renderList();
+      $("count").textContent = d.message || "Set your Silo API key in the plugin settings to load episodes.";
+      return;
     }
-    $("count").textContent = d.total + " episode" + (d.total === 1 ? "" : "s") + " · " + d.missing + " missing a thumbnail" + (d.truncated ? " (list truncated)" : "");
+    if (d.loading) {
+      renderList();
+      $("count").textContent = "Reading your Silo library… " + (d.progress || "");
+      pollTimer = setTimeout(() => { if (my === listToken) loadList(false); }, 1500);
+      return;
+    }
+    $("count").textContent = d.total + " episode" + (d.total === 1 ? "" : "s") + " shown · " + d.missing + " missing a still" + (d.warnings ? " · " + d.warnings + " series could not be read" : "");
     renderList();
   } catch (e) {
     if (my !== listToken) return;
@@ -120,19 +129,19 @@ function renderList() {
   const ul = $("list"); ul.replaceChildren();
   for (const ep of episodes) {
     const li = document.createElement("li");
-    if (current && current.path === ep.path) li.className = "sel";
+    if (current && current.content_id === ep.content_id) li.className = "sel";
     const nm = document.createElement("div"); nm.className = "nm";
-    const b = document.createElement("b"); b.textContent = ep.filename; b.title = ep.path;
-    const sm = document.createElement("small"); sm.textContent = ep.show;
+    const b = document.createElement("b"); b.textContent = epCode(ep) + " · " + (ep.title || "Untitled"); b.title = ep.title;
+    const sm = document.createElement("small"); sm.textContent = ep.series_title;
     nm.append(b, sm);
     const badge = document.createElement("span");
-    badge.className = "badge " + (ep.has_thumb ? "has" : "miss"); badge.textContent = ep.has_thumb ? "Has thumb" : "Missing";
+    badge.className = "badge " + (ep.has_still ? "has" : "miss"); badge.textContent = ep.has_still ? "Has still" : "Missing";
     li.append(nm, badge);
     li.onclick = () => select(ep);
     ul.append(li);
   }
 }
-function select(ep) { current = ep; renderList(); $("title").textContent = ep.filename; $("path").textContent = ep.path; $("reroll").disabled = false; roll(); }
+function select(ep) { current = ep; renderList(); $("title").textContent = epCode(ep) + " · " + (ep.title || "Untitled"); $("path").textContent = ep.series_title; $("reroll").disabled = false; roll(); }
 
 async function roll() {
   if (!current) return;
@@ -144,7 +153,7 @@ async function roll() {
   $("grid").className = "g" + grid; $("grid").replaceChildren();
   $("reroll").disabled = true; setStatus("Probing video…", "muted");
   try {
-    const p = await post("/api/probe", {video_path: ep.path, grid}, ac.signal);
+    const p = await post("/api/probe", {content_id: ep.content_id, grid}, ac.signal);
     if (stale()) return;
     const tiles = p.timestamps.map(ts => {
       const btn = document.createElement("button"); btn.type = "button"; btn.className = "frame ph"; btn.disabled = true;
@@ -159,13 +168,13 @@ async function roll() {
       while (next < tiles.length && !stale()) {
         const t = tiles[next++];
         try {
-          const f = await post("/api/frame", {video_path: ep.path, timestamp: t.ts}, ac.signal);
+          const f = await post("/api/frame", {content_id: ep.content_id, timestamp: t.ts}, ac.signal);
           if (stale()) return;
           t.data = f; t.loaded = true;
           t.btn.replaceChildren(); t.btn.className = "frame"; t.btn.disabled = false;
           const img = document.createElement("img"); img.src = f.image_data_url; img.alt = f.label;
           const lab = document.createElement("span"); lab.textContent = f.label;
-          t.btn.append(img, lab); t.btn.title = "Save this frame as the thumbnail";
+          t.btn.append(img, lab); t.btn.title = "Upload this frame to Silo as the still";
           t.btn.onclick = () => save(ep, f, t.btn);
         } catch (e) {
           if (stale() || e.name === "AbortError") return;
@@ -202,20 +211,20 @@ async function roll() {
       }
     }
     const bad = failed ? " " + failed + " frame" + (failed === 1 ? "" : "s") + " failed." : "";
-    setStatus("Click a frame to save it as the thumbnail." + bad + note, (note.includes("unavailable") || failed) ? "err" : "muted");
+    setStatus("Click a frame to upload it as the episode still." + bad + note, (note.includes("unavailable") || failed) ? "err" : "muted");
   } catch (e) { if (!stale() && e.name !== "AbortError") setStatus(e.message, "err"); }
   finally { if (!stale()) $("reroll").disabled = false; }
 }
 async function save(ep, f, btn) {
-  setStatus("Saving " + f.label + "…", "muted");
+  setStatus("Uploading " + f.label + " to Silo…", "muted");
   document.querySelectorAll(".frame").forEach(x => x.disabled = true);
   try {
-    const d = await post("/api/save", {video_path: ep.path, timestamp: f.timestamp});
+    const d = await post("/api/save", {content_id: ep.content_id, timestamp: f.timestamp});
     document.querySelectorAll(".frame.saved").forEach(x => x.classList.remove("saved"));
     btn.classList.add("saved");
-    ep.has_thumb = true; ep.thumb_path = d.thumb_path; renderList();
-    setStatus("Saved " + f.label + " → " + d.thumb_path, "ok");
-  } catch (e) { setStatus("Save failed: " + e.message, "err"); }
+    ep.has_still = true; renderList();
+    setStatus("Uploaded " + f.label + " to Silo as the episode still.", "ok");
+  } catch (e) { setStatus("Upload failed: " + e.message, "err"); }
   finally { document.querySelectorAll(".frame").forEach(x => x.disabled = false); }
 }
 let timer;

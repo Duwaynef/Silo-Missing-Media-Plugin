@@ -1,0 +1,112 @@
+package thumb
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"strings"
+
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
+)
+
+// Stats summarises a run.
+type Stats struct {
+	Libraries int
+	Series    int
+	Checked   int // episodes seen
+	HadStill  int // already had an episode still in Silo
+	Uploaded  int
+	WouldMake int // dry-run
+	Failed    int
+	Limited   bool // stopped because max_per_run was reached
+}
+
+// Framer produces the best full-quality JPEG for a video.
+type Framer interface {
+	BestFrame(ctx context.Context, video, query string) ([]byte, error)
+}
+
+// Filler finds episodes without a still through Silo's API and uploads a
+// generated one. Nothing is written to the media folders.
+type Filler struct {
+	Config Config
+	Silo   *silo.Client
+	Frames Framer // may be nil in dry-run
+	Log    *slog.Logger
+}
+
+// ClipQuery is the CLIP text for an episode.
+func ClipQuery(seriesTitle, episodeTitle string) string {
+	return strings.TrimSpace(seriesTitle + " " + episodeTitle)
+}
+
+// Run processes every TV library. It returns ctx.Err() if cancelled.
+func (f *Filler) Run(ctx context.Context) (Stats, error) {
+	var st Stats
+	log := f.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	crawl, errs, err := f.Silo.ListAllEpisodes(ctx, f.Config.LibraryFilter, nil)
+	st.Libraries, st.Series = crawl.Libraries, crawl.Series
+	for _, e := range errs {
+		log.Warn("could not list a series", "error", e)
+		st.Failed++
+	}
+	if err != nil {
+		return st, err
+	}
+	for _, ep := range crawl.Episodes {
+		if err := ctx.Err(); err != nil {
+			return st, err
+		}
+		st.Checked++
+		if ep.HasEpisodeStill {
+			st.HadStill++
+			continue
+		}
+		if f.Config.MaxPerRun > 0 && st.Uploaded+st.WouldMake >= f.Config.MaxPerRun {
+			st.Limited = true
+			break
+		}
+		name := ep.SeriesTitle + " " + ep.Label() + " " + ep.Title
+		path, err := f.Silo.GetItemFilePath(ctx, ep.ContentID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return st, ctx.Err()
+			}
+			st.Failed++
+			log.Warn("no file path", "episode", name, "error", err)
+			continue
+		}
+		if f.Config.DryRun {
+			st.WouldMake++
+			log.Info("dry run: would generate and upload a still", "episode", name, "file", path)
+			continue
+		}
+		if f.Frames == nil {
+			return st, errors.New("no frame generator configured")
+		}
+		if _, err := os.Stat(path); err != nil {
+			st.Failed++
+			log.Warn("video file not readable by the plugin", "episode", name, "file", path, "error", err)
+			continue
+		}
+		img, err := f.Frames.BestFrame(ctx, path, ClipQuery(ep.SeriesTitle, ep.Title))
+		if err == nil {
+			_, err = f.Silo.UploadStill(ctx, ep.ContentID, img)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return st, ctx.Err()
+			}
+			st.Failed++
+			log.Warn("still failed", "episode", name, "error", err)
+			continue
+		}
+		st.Uploaded++
+		log.Info("still uploaded", "episode", name, "file", path)
+	}
+	return st, nil
+}

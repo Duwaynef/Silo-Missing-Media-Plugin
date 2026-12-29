@@ -174,6 +174,21 @@ func (g *FFmpegGenerator) ExtractFrame(ctx context.Context, video, dest string, 
 	return g.extract(ctx, video, dest, ts)
 }
 
+// ExtractBytes returns a full-quality JPEG of the frame at ts seconds. The
+// temp file lives in the system temp directory, never next to the media.
+func (g *FFmpegGenerator) ExtractBytes(ctx context.Context, video string, ts float64) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "silo-still-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	dest := filepath.Join(dir, "still.jpg")
+	if err := g.ExtractFrame(ctx, video, dest, ts); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(dest)
+}
+
 // PreviewFrame returns a compact JPEG (320px wide) of the frame at ts seconds.
 // It uses fast input seeking and a temp file in the system temp directory
 // (never next to the media, which may be read-only).

@@ -1,0 +1,126 @@
+package thumb
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
+)
+
+type fillFake struct {
+	mu      sync.Mutex
+	uploads map[string]string
+}
+
+func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
+	t.Helper()
+	f := &fillFake{uploads: map[string]string{}}
+	mux := http.NewServeMux()
+	j := func(w http.ResponseWriter, v any) { _ = json.NewEncoder(w).Encode(v) }
+	mux.HandleFunc("GET /api/v2/profiles", func(w http.ResponseWriter, r *http.Request) {
+		j(w, map[string]any{"items": []map[string]any{{"id": "p", "is_primary": true}}})
+	})
+	mux.HandleFunc("GET /api/v2/libraries", func(w http.ResponseWriter, r *http.Request) {
+		j(w, map[string]any{"items": []map[string]any{{"id": "L", "name": "TV", "type": "series", "enabled": true}}})
+	})
+	mux.HandleFunc("GET /api/v2/catalog", func(w http.ResponseWriter, r *http.Request) {
+		j(w, map[string]any{"items": []map[string]any{{"content_id": "s", "title": "Molly Show"}}})
+	})
+	mux.HandleFunc("GET /api/v2/catalog/series/s/seasons", func(w http.ResponseWriter, r *http.Request) {
+		j(w, map[string]any{"items": []map[string]any{{"content_id": "sn", "season_number": 1, "title": "S1", "episode_count": 3}}})
+	})
+	mux.HandleFunc("GET /api/v2/catalog/series/s/seasons/1/episodes", func(w http.ResponseWriter, r *http.Request) {
+		j(w, map[string]any{"items": []map[string]any{
+			{"content_id": "e1", "season_number": 1, "episode_number": 1, "title": "One", "still_url": "u", "still_is_episode_still": true},
+			{"content_id": "e2", "season_number": 1, "episode_number": 2, "title": "Two", "still_url": "u", "still_is_episode_still": false},
+			{"content_id": "e3", "season_number": 1, "episode_number": 3, "title": "Three"},
+		}})
+	})
+	mux.HandleFunc("GET /api/v2/admin/items/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+		j(w, map[string]any{"items": []map[string]any{{"file_path": vids[r.PathValue("id")]}}})
+	})
+	mux.HandleFunc("POST /api/v2/admin/items/{id}/images/upload", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		file, _, _ := r.FormFile("image")
+		data, _ := io.ReadAll(file)
+		f.mu.Lock()
+		f.uploads[r.PathValue("id")] = r.FormValue("type") + ":" + string(data)
+		f.mu.Unlock()
+		j(w, map[string]any{"content_id": r.PathValue("id"), "stored_path": "p", "thumbhash": "t"})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return f, silo.New(srv.URL, "key")
+}
+
+type fakeFramer struct{ queries []string }
+
+func (f *fakeFramer) BestFrame(_ context.Context, video, query string) ([]byte, error) {
+	f.queries = append(f.queries, query)
+	return []byte("JPG:" + filepath.Base(video)), nil
+}
+
+func TestFillerUploadsOnlyMissingAndWritesNothingBesideMedia(t *testing.T) {
+	dir := t.TempDir()
+	v2, v3 := filepath.Join(dir, "two.mkv"), filepath.Join(dir, "three.mkv")
+	touch(t, v2)
+	touch(t, v3)
+	fake, c := startFake(t, map[string]string{"e2": v2, "e3": v3})
+	fr := &fakeFramer{}
+	st, err := (&Filler{Config: DefaultConfig(), Silo: c, Frames: fr, Log: quiet()}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Libraries != 1 || st.Checked != 3 || st.HadStill != 1 || st.Uploaded != 2 || st.Failed != 0 {
+		t.Errorf("%+v", st)
+	}
+	if fake.uploads["e2"] != "still:JPG:two.mkv" || fake.uploads["e3"] != "still:JPG:three.mkv" || len(fake.uploads) != 2 {
+		t.Errorf("uploads %v", fake.uploads)
+	}
+	if strings.Join(fr.queries, "|") != "Molly Show Two|Molly Show Three" {
+		t.Errorf("queries %v", fr.queries)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 {
+		t.Errorf("media dir must be untouched, has %d entries", len(entries))
+	}
+}
+
+func TestFillerDryRunMaxPerRunAndMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	v2 := filepath.Join(dir, "two.mkv")
+	touch(t, v2)
+	fake, c := startFake(t, map[string]string{"e2": v2, "e3": filepath.Join(dir, "gone.mkv")})
+	cfg := DefaultConfig()
+	cfg.DryRun = true
+	st, err := (&Filler{Config: cfg, Silo: c, Log: quiet()}).Run(context.Background())
+	if err != nil || st.WouldMake != 2 || st.Uploaded != 0 || len(fake.uploads) != 0 {
+		t.Fatalf("dry run %+v %v %v", st, err, fake.uploads)
+	}
+	cfg.MaxPerRun = 1
+	st, _ = (&Filler{Config: cfg, Silo: c, Log: quiet()}).Run(context.Background())
+	if st.WouldMake != 1 || !st.Limited {
+		t.Errorf("max_per_run: %+v", st)
+	}
+	st, err = (&Filler{Config: DefaultConfig(), Silo: c, Frames: &fakeFramer{}, Log: quiet()}).Run(context.Background())
+	if err != nil || st.Uploaded != 1 || st.Failed != 1 {
+		t.Errorf("unreadable file counts as failed: %+v %v", st, err)
+	}
+}
+
+func TestFillerCancelled(t *testing.T) {
+	_, c := startFake(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (&Filler{Config: DefaultConfig(), Silo: c, Log: quiet()}).Run(ctx); err == nil {
+		t.Error("cancelled run must return an error")
+	}
+}
