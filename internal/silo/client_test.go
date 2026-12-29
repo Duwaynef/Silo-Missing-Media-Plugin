@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,10 @@ func newFake(t *testing.T) (*fake, *Client) {
 		}})
 	})
 	mux.HandleFunc("GET /api/v2/admin/items/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+		if n, _ := strconv.Atoi(r.URL.Query().Get("limit")); n > 200 {
+			http.Error(w, `{"detail":"expected number <= 200"}`, 422)
+			return
+		}
 		switch r.PathValue("id") {
 		case "nofiles":
 			writeJSON(w, map[string]any{"items": []any{}})
@@ -273,6 +278,10 @@ func TestMultiEpisodeResolvedViaSeriesFiles(t *testing.T) {
 			 {"content_id":"episode-tvdb-1-41","season_number":1,"episode_number":41,"episode_number_end":42,"title":"Double","files":[{"file_id":"f41"}]},
 			 {"content_id":"episode-tvdb-1-29","season_number":1,"episode_number":29,"title":"Unripped","files":[]}]}`))
 		case p == "/api/v2/admin/items/ser/files":
+			if n, _ := strconv.Atoi(r.URL.Query().Get("limit")); n > 200 {
+				http.Error(w, `{"detail":"expected number <= 200"}`, 422)
+				return
+			}
 			if r.URL.Query().Get("cursor") == "" {
 				w.Write([]byte(`{"items":[{"id":"f1","file_path":"/tv/a.mkv"}],"page":{"has_more":true,"next_cursor":"c2"}}`))
 			} else {

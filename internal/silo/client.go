@@ -653,7 +653,7 @@ func (c *Client) loadSeriesFiles(ctx context.Context, seriesID string) (*seriesF
 	sf = &seriesFiles{byID: map[string]string{}}
 	cursor := ""
 	for range maxPages {
-		q := url.Values{"limit": {"500"}}
+		q := url.Values{"limit": {"200"}}
 		if cursor != "" {
 			q.Set("cursor", cursor)
 		}
@@ -709,7 +709,9 @@ func (c *Client) ResolveFilePath(ctx context.Context, ep Episode) (string, error
 		if err != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if err == nil {
+		if err != nil {
+			slog.Warn("could not list series files; falling back to the episode's own files", "series_id", ep.SeriesID, "err", err)
+		} else {
 			for _, f := range ep.Files {
 				if p := sf.byID[f.FileID]; p != "" && f.FileID != "" {
 					return p, nil
