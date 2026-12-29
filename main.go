@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/webui"
@@ -21,7 +22,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.4.3"
+var version = "0.5.0"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -73,7 +74,11 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 	if cfg.APIKey == "" {
 		return nil, errors.New("no Silo API key configured; create an admin API key in Silo and set it in the plugin's Silo API settings")
 	}
-	filler := &thumb.Filler{Config: cfg, Silo: silo.New(cfg.SiloOrigin, cfg.APIKey), Log: log}
+	hist, herr := history.Open(history.DefaultPath())
+	if herr != nil {
+		log.Warn("could not read update history", "error", herr)
+	}
+	filler := &thumb.Filler{Config: cfg, Silo: silo.New(cfg.SiloOrigin, cfg.APIKey), Log: log, History: hist}
 	if !cfg.DryRun {
 		tools, err := thumb.ResolveTools(cfg.FFmpegPath, cfg.FFprobePath)
 		if err != nil {

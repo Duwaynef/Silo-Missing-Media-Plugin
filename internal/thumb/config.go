@@ -16,24 +16,25 @@ const DefaultClipCandidates = 18
 
 // Config is the parsed plugin configuration.
 type Config struct {
-	SiloOrigin     string   // Silo API origin, e.g. http://localhost:8080
-	APIKey         string   // admin API key created in Silo
-	LibraryFilter  []string // library names or IDs; empty = every TV library
-	MinPercent     int
-	MaxPercent     int
-	FFmpegPath     string
-	FFprobePath    string
-	MaxPerRun      int
-	DryRun         bool
-	QualityFilter  bool   // skip dark / flat / blurry frames
-	ClipEndpoint   string // optional CLIP sidecar URL
-	ClipCandidates int    // candidate frames scored when CLIP is on
-	LogLevel       slog.Level
+	SiloOrigin      string   // Silo API origin, e.g. http://localhost:8080
+	APIKey          string   // admin API key created in Silo
+	LibraryFilter   []string // library names or IDs; empty = every TV library
+	MinPercent      int
+	MaxPercent      int
+	FFmpegPath      string
+	FFprobePath     string
+	MaxPerRun       int
+	DryRun          bool
+	QualityFilter   bool   // skip dark / flat / blurry frames
+	ClipEndpoint    string // optional CLIP sidecar URL
+	ClipCandidates  int    // candidate frames scored when CLIP is on
+	PreferAnimation bool   // for animated series, prefer cartoon frames over live-action ones (needs CLIP)
+	LogLevel        slog.Level
 }
 
 // DefaultConfig returns the documented defaults.
 func DefaultConfig() Config {
-	return Config{SiloOrigin: DefaultSiloOrigin, MinPercent: 20, MaxPercent: 75, QualityFilter: true, ClipCandidates: DefaultClipCandidates, LogLevel: slog.LevelInfo}
+	return Config{SiloOrigin: DefaultSiloOrigin, MinPercent: 20, MaxPercent: 75, QualityFilter: true, ClipCandidates: DefaultClipCandidates, PreferAnimation: true, LogLevel: slog.LevelInfo}
 }
 
 // ParseEntries builds a Config from Silo config entries, applying defaults and
@@ -69,6 +70,9 @@ func ParseEntries(entries []*pluginv1.ConfigEntry) Config {
 				cfg.QualityFilter = boolean(v)
 			}
 			cfg.ClipEndpoint = strings.TrimSpace(str(f["clip_endpoint"]))
+			if v, ok := f["prefer_animation"]; ok && v != nil {
+				cfg.PreferAnimation = boolean(v)
+			}
 			if v, ok := num(f["clip_candidates"]); ok {
 				cfg.ClipCandidates = v
 			}

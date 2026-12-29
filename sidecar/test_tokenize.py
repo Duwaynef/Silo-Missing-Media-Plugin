@@ -15,6 +15,14 @@ def load_build_ids():
     return ns["build_ids"]
 
 
+def load_order_indices():
+    tree = ast.parse(SRC)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "order_indices")
+    ns = {}
+    exec(compile(ast.Module([fn], []), "app.py", "exec"), ns)
+    return ns["order_indices"]
+
+
 class TokenizeTest(unittest.TestCase):
     def test_no_version_specific_calls(self):
         for name in FORBIDDEN:
@@ -28,6 +36,12 @@ class TokenizeTest(unittest.TestCase):
         self.assertEqual((n, ids[:3]), (3, [49406, 5, 49407]))
         ids, n = f(list(range(500)), 49406, 49407, 49407)  # long: EOS kept at index 76
         self.assertEqual((len(ids), n, ids[0], ids[76]), (77, 77, 49406, 49407))
+
+    def test_order_indices(self):
+        f = load_order_indices()
+        scores = [0.9, 0.5, 0.7, 0.1]
+        self.assertEqual(f(scores), [0, 2, 1, 3])  # plain: by score
+        self.assertEqual(f(scores, [False, True, False, True]), [1, 3, 0, 2])  # animated first
 
 
 if __name__ == "__main__":

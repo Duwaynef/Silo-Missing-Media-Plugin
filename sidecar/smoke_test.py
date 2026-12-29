@@ -25,6 +25,7 @@ def main():
     ids, n = app.build_ids(list(tok.encode("a TV show frame showing canoe").ids), bos, eos, eos)
     assert len(ids) == app.CONTEXT_LEN == 77, len(ids)
     assert ids[0] == bos and ids[n - 1] == eos and n > 2, (n, ids[:12])
+    assert app.order_indices([0.1, 0.9, 0.5], [True, False, True]) == [2, 0, 1]
     print("tokenizer smoke test ok:", len(enc.ids), "tokens, padded to", len(ids))
 
 

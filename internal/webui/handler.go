@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -69,6 +70,11 @@ type Handler struct {
 	// ListWait is how long GET episodes waits for a crawl before answering
 	// "loading" (default 7s, shortened to stay 2s inside the request deadline).
 	ListWait time.Duration
+	// History records stills uploaded through the picker; when nil the default
+	// file (history.DefaultPath) is opened on first use.
+	History *history.Store
+
+	histOnce sync.Once
 
 	mu   sync.Mutex
 	csrf map[int]string
@@ -327,18 +333,26 @@ func queryValue(req *pluginv1.HandleHTTPRequest, key string) string {
 }
 
 type apiEpisode struct {
-	ContentID        string `json:"content_id"`
-	SeriesTitle      string `json:"series_title"`
-	SeasonNumber     int    `json:"season_number"`
-	EpisodeNumber    int    `json:"episode_number"`
-	EpisodeNumberEnd int    `json:"episode_number_end,omitempty"`
-	SeriesContentID  string `json:"series_content_id"`
-	FileID           string `json:"file_id"`
-	Label            string `json:"label"`
-	Title            string `json:"title"`
-	HasStill         bool   `json:"has_still"`
-	StillURL         string `json:"still_url"`
-	ClipQuery        string `json:"clip_query"`
+	ContentID        string      `json:"content_id"`
+	SeriesTitle      string      `json:"series_title"`
+	SeasonNumber     int         `json:"season_number"`
+	EpisodeNumber    int         `json:"episode_number"`
+	EpisodeNumberEnd int         `json:"episode_number_end,omitempty"`
+	SeriesContentID  string      `json:"series_content_id"`
+	FileID           string      `json:"file_id"`
+	Label            string      `json:"label"`
+	Title            string      `json:"title"`
+	HasStill         bool        `json:"has_still"`
+	StillURL         string      `json:"still_url"`
+	ClipQuery        string      `json:"clip_query"`
+	History          *apiHistory `json:"history,omitempty"`
+}
+
+type apiHistory struct {
+	Timestamp float64 `json:"timestamp"`
+	Source    string  `json:"source"`
+	CLIPScore float64 `json:"clip_score,omitempty"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type episodesResponse struct {
@@ -351,6 +365,15 @@ type episodesResponse struct {
 	Warnings      int          `json:"warnings,omitempty"`
 	SkippedErrors []string     `json:"skipped_errors,omitempty"`
 	Message       string       `json:"message,omitempty"`
+}
+
+func (h *Handler) historyStore() *history.Store {
+	h.histOnce.Do(func() {
+		if h.History == nil {
+			h.History, _ = history.Open(history.DefaultPath())
+		}
+	})
+	return h.History
 }
 
 func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
@@ -384,7 +407,14 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 		return jsonResp(http.StatusBadGateway, apiError{"could not load episodes from Silo: " + l.err.Error()})
 	}
 	q := strings.ToLower(strings.TrimSpace(queryValue(req, "q")))
-	missingOnly := strings.EqualFold(queryValue(req, "missing_only"), "true")
+	filter := strings.ToLower(strings.TrimSpace(queryValue(req, "filter")))
+	if filter != "missing" && filter != "updated" && filter != "all" {
+		filter = "all"
+		if strings.EqualFold(queryValue(req, "missing_only"), "true") {
+			filter = "missing"
+		}
+	}
+	hist := h.historyStore()
 	h.cacheMu.Lock()
 	defer h.cacheMu.Unlock()
 	out := make([]apiEpisode, 0, len(l.eps))
@@ -402,12 +432,28 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 		}
 		if !ep.HasEpisodeStill {
 			missing++
-		} else if missingOnly {
+		}
+		he, updated := hist.Get(ep.ContentID)
+		switch {
+		case filter == "missing" && ep.HasEpisodeStill:
+			continue
+		case filter == "updated" && !updated:
 			continue
 		}
-		out = append(out, apiEpisode{ContentID: ep.ContentID, SeriesTitle: ep.SeriesTitle, SeasonNumber: ep.SeasonNumber,
+		var ah *apiHistory
+		if updated {
+			ah = &apiHistory{Timestamp: he.Timestamp, Source: he.Source, CLIPScore: he.CLIPScore, UpdatedAt: he.UpdatedAt}
+		}
+		out = append(out, apiEpisode{History: ah, ContentID: ep.ContentID, SeriesTitle: ep.SeriesTitle, SeasonNumber: ep.SeasonNumber,
 			EpisodeNumber: ep.EpisodeNumber, EpisodeNumberEnd: ep.EpisodeNumberEnd, SeriesContentID: ep.SeriesID, FileID: ep.FileID, Label: ep.Label(), Title: ep.Title, HasStill: ep.HasEpisodeStill, StillURL: ep.StillURL,
 			ClipQuery: thumb.ClipQuery(ep.SeriesTitle, ep.Title)})
+	}
+	if filter == "updated" {
+		sort.SliceStable(out, func(a, b int) bool {
+			ta, _ := time.Parse(time.RFC3339Nano, out[a].History.UpdatedAt)
+			tb, _ := time.Parse(time.RFC3339Nano, out[b].History.UpdatedAt)
+			return ta.After(tb)
+		})
 	}
 	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs})
 }
@@ -527,6 +573,9 @@ type probeResponse struct {
 	Timestamps  []float64 `json:"timestamps"`
 	ClipQuery   string    `json:"clip_query"`
 	ClipEnabled bool      `json:"clip_enabled"`
+	// PreferAnimation: the series is animated and the setting is on, so the UI
+	// asks CLIP to separate cartoon frames from live-action ones.
+	PreferAnimation bool `json:"prefer_animation"`
 }
 
 func (h *Handler) probe(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
@@ -552,12 +601,14 @@ func (h *Handler) probe(ctx context.Context, body []byte) *pluginv1.HandleHTTPRe
 		return jsonResp(http.StatusBadGateway, apiError{"could not read the video duration (is ffprobe working?)"})
 	}
 	query := thumb.EpisodeQuery(video)
+	prefer := false
 	if ep, ok := h.episodeMeta(req.ContentID); ok {
 		query = thumb.ClipQuery(ep.SeriesTitle, ep.Title)
+		prefer = cfg.PreferAnimation && cfg.ClipEndpoint != "" && silo.IsAnimatedSeries(ep.SeriesGenres)
 	}
 	return jsonResp(http.StatusOK, probeResponse{
 		ContentID: req.ContentID, Duration: duration, Timestamps: h.timestamps(cfg, duration, edge*edge),
-		ClipQuery: query, ClipEnabled: cfg.ClipEndpoint != "",
+		ClipQuery: query, ClipEnabled: cfg.ClipEndpoint != "", PreferAnimation: prefer,
 	})
 }
 
@@ -612,15 +663,18 @@ func (h *Handler) frame(ctx context.Context, body []byte) *pluginv1.HandleHTTPRe
 }
 
 type rankRequest struct {
-	Query  string   `json:"query"`
-	Images []string `json:"images"`
+	Query           string   `json:"query"`
+	Images          []string `json:"images"`
+	PreferAnimation bool     `json:"prefer_animation"`
 }
 
 type rankResponse struct {
-	ClipUsed  bool      `json:"clip_used"`
-	Query     string    `json:"query,omitempty"`
-	Scores    []float64 `json:"scores"`
-	ClipError string    `json:"clip_error,omitempty"`
+	ClipUsed    bool      `json:"clip_used"`
+	Query       string    `json:"query,omitempty"`
+	Scores      []float64 `json:"scores"`
+	StyleScores []float64 `json:"style_scores,omitempty"`
+	IsAnimated  []bool    `json:"is_animated,omitempty"`
+	ClipError   string    `json:"clip_error,omitempty"`
 }
 
 func (h *Handler) rank(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
@@ -659,11 +713,11 @@ func (h *Handler) rank(ctx context.Context, body []byte) *pluginv1.HandleHTTPRes
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	scores, err := thumb.RankFrames(cctx, cfg.ClipEndpoint, req.Query, jpegs)
+	res, err := thumb.RankFramesWithOptions(cctx, cfg.ClipEndpoint, req.Query, jpegs, req.PreferAnimation && cfg.PreferAnimation)
 	if err != nil {
 		return jsonResp(http.StatusOK, rankResponse{Scores: []float64{}, ClipError: err.Error()})
 	}
-	return jsonResp(http.StatusOK, rankResponse{ClipUsed: true, Query: req.Query, Scores: scores})
+	return jsonResp(http.StatusOK, rankResponse{ClipUsed: true, Query: req.Query, Scores: res.Scores, StyleScores: res.StyleScores, IsAnimated: res.IsAnimated})
 }
 
 // FormatLabel renders seconds as MM:SS (or H:MM:SS past an hour).
@@ -681,6 +735,7 @@ func FormatLabel(sec float64) string {
 type saveRequest struct {
 	ContentID string   `json:"content_id"`
 	Timestamp *float64 `json:"timestamp"`
+	ClipScore float64  `json:"clip_score"`
 }
 
 type saveResponse struct {
@@ -716,6 +771,12 @@ func (h *Handler) save(ctx context.Context, body []byte) *pluginv1.HandleHTTPRes
 		return jsonResp(http.StatusBadGateway, apiError{"could not upload the still to Silo: " + err.Error()})
 	}
 	h.markHasStill(req.ContentID)
+	entry := history.Entry{ContentID: req.ContentID, Timestamp: *req.Timestamp, Source: "manual", CLIPScore: req.ClipScore,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	if ep, ok := h.episodeMeta(req.ContentID); ok {
+		entry.SeriesContentID, entry.SeriesTitle, entry.Label, entry.Title = ep.SeriesID, ep.SeriesTitle, ep.Label(), ep.Title
+	}
+	_ = h.historyStore().Record(entry)
 	return jsonResp(http.StatusOK, saveResponse{OK: true, ContentID: req.ContentID, Timestamp: *req.Timestamp, ImageURL: applied.ImageURL})
 }
 

@@ -310,3 +310,46 @@ func TestMultiEpisodeResolvedViaSeriesFiles(t *testing.T) {
 		t.Errorf("unmatched episode should fall back to its own endpoint: err=%v hits=%d", err, epHits)
 	}
 }
+
+func TestIsAnimatedSeriesAndLenientGenres(t *testing.T) {
+	for g, want := range map[string]bool{"Animation": true, " anime ": true, "CARTOON": true, "Animated": true, "Drama": false, "": false} {
+		if got := IsAnimatedSeries([]string{"Comedy", g}); got != want {
+			t.Errorf("%q: %v", g, got)
+		}
+	}
+	if IsAnimatedSeries(nil) {
+		t.Error("nil genres")
+	}
+	for in, want := range map[string]string{
+		`{"content_id":"a","title":"A","genres":["Animation","Kids"]}`:        "Animation,Kids",
+		`{"content_id":"a","title":"A","genres":[{"name":"Anime"},{"id":3}]}`: "Anime",
+		`{"content_id":"a","title":"A","genres":"Cartoon"}`:                   "Cartoon",
+		`{"content_id":"a","title":"A","genres":null}`:                        "",
+		`{"content_id":"a","title":"A"}`:                                      "",
+		`{"content_id":"a","title":"A","genres":42}`:                          "",
+	} {
+		var s Series
+		if err := json.Unmarshal([]byte(in), &s); err != nil || strings.Join(s.Genres, ",") != want || s.ContentID != "a" {
+			t.Errorf("%s -> %+v %v", in, s, err)
+		}
+	}
+}
+
+func TestRetry429FourTimes(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/profiles") {
+			w.Write([]byte(`{"items":[{"id":"p","is_primary":true}]}`))
+			return
+		}
+		calls++
+		w.Header().Set("Retry-After", "0")
+		http.Error(w, `{"title":"slow down"}`, 429)
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL, "k").ListSeasons(context.Background(), "s")
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 429 || calls != 5 {
+		t.Fatalf("err=%v calls=%d (want 1 try + 4 retries)", err, calls)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/thumb"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -135,7 +136,9 @@ if [ "$out" = "pipe:1" ]; then printf 'JPEGDATA'; else printf 'FULL-%s' "$ss" > 
 	f.silo = httptest.NewServer(mux)
 	t.Cleanup(f.silo.Close)
 
+	hist, _ := history.Open(filepath.Join(root, "hist", "history.json"))
 	f.h = &Handler{
+		History: hist,
 		Config: func() thumb.Config {
 			c := thumb.DefaultConfig()
 			c.SiloOrigin, c.APIKey = f.silo.URL, "sa_key"
@@ -446,5 +449,38 @@ func TestFormatLabel(t *testing.T) {
 		if got := FormatLabel(in); got != want {
 			t.Errorf("FormatLabel(%v) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestUpdatedFilterAndManualHistory(t *testing.T) {
+	f := newFixture(t)
+	list(t, f, nil)
+	if u := list(t, f, map[string]any{"filter": "updated"}); u.Total != 0 {
+		t.Fatalf("nothing updated yet: %+v", u)
+	}
+	for _, id := range []string{"e2", "e1"} { // e1 saved last: newest
+		if r := f.post(t, SavePath, map[string]any{"content_id": id, "timestamp": 42.5, "clip_score": 0.31}); r.GetStatusCode() != 200 {
+			t.Fatalf("save %s: %d %s", id, r.GetStatusCode(), r.GetBody())
+		}
+	}
+	he, ok := f.h.History.Get("e2")
+	if !ok || he.Source != "manual" || he.Timestamp != 42.5 || he.CLIPScore != 0.31 || he.Label != "S01E02" || he.SeriesTitle != "Molly Show" {
+		t.Fatalf("history entry: %+v %v", he, ok)
+	}
+	u := list(t, f, map[string]any{"filter": "updated"})
+	if u.Total != 2 || u.Episodes[0].ContentID != "e1" || u.Episodes[1].ContentID != "e2" {
+		t.Fatalf("updated newest first: %+v", u.Episodes)
+	}
+	if h := u.Episodes[0].History; h == nil || h.Source != "manual" || h.Timestamp != 42.5 || h.UpdatedAt == "" {
+		t.Errorf("history metadata: %+v", u.Episodes[0].History)
+	}
+	if a := list(t, f, map[string]any{"filter": "all"}); a.Total != 4 {
+		t.Errorf("all: %d", a.Total)
+	}
+	if m := list(t, f, map[string]any{"filter": "missing"}); m.Total != 2 { // e9 and e3 left
+		t.Errorf("missing: %d", m.Total)
+	}
+	if m := list(t, f, map[string]any{"missing_only": "true"}); m.Total != 2 {
+		t.Errorf("legacy missing_only: %d", m.Total)
 	}
 }

@@ -102,3 +102,30 @@ func TestRankFramesErrors(t *testing.T) {
 }
 
 func decodeJSON(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+
+func TestRankFramesWithOptionsPreferAnimation(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		if got["prefer_animation"] == true {
+			_, _ = w.Write([]byte(`{"scores":[0.2,0.6],"style_scores":[-0.05,0.07],"is_animated":[false,true],"ranked_indices":[1,0]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"scores":[0.2,0.6],"ranked_indices":[1,0]}`))
+	}))
+	defer srv.Close()
+	imgs := [][]byte{[]byte("a"), []byte("b")}
+	r, err := RankFramesWithOptions(context.Background(), srv.URL, "q", imgs, true)
+	if err != nil || got["prefer_animation"] != true || len(r.IsAnimated) != 2 || r.IsAnimated[0] || !r.IsAnimated[1] ||
+		r.StyleScores[1] != 0.07 || r.RankedIndices[0] != 1 || r.Scores[1] != 0.6 {
+		t.Fatalf("%+v %v %v", r, err, got)
+	}
+	r, err = RankFramesWithOptions(context.Background(), srv.URL, "q", imgs, false)
+	if err != nil || got["prefer_animation"] != nil || r.IsAnimated != nil || len(r.Scores) != 2 {
+		t.Fatalf("plain: %+v %v %v", r, err, got)
+	}
+	if sc, err := RankFrames(context.Background(), srv.URL, "q", imgs); err != nil || len(sc) != 2 {
+		t.Errorf("wrapper: %v %v", sc, err)
+	}
+}

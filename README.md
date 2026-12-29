@@ -106,3 +106,10 @@ Releases: push a `v*` tag; the workflow builds both binaries, verifies the manif
 ## License
 
 AGPL-3.0-or-later.
+
+
+## v0.5.0 additions
+
+- **Cartoon filter (`prefer_animation`, default on):** for series whose genres include Animation, Anime or Cartoon, and with the CLIP sidecar configured, the scheduled task and the picker prefer cartoon frames over live-action ones (intro or credits shots). The picker dims live-action tiles with a "Live-action" tag. Requires the v0.5.0 sidecar image.
+- **Update history:** every still the plugin uploads (auto or manual) is remembered in `history.json` (under `/config/plugins/community.silo-missing-media/` when `/config` is writable, otherwise the user config dir). The picker has **Missing / Updated by plugin / All** filters and shows `Auto · 07:53` / `Manual · 12:14` badges; click one to pick a better frame.
+- Silo requests retry up to 4 times on HTTP 429/502/503/504 (honoring `Retry-After`).

@@ -94,6 +94,30 @@ app = FastAPI(title="silo-missing-media-clip", lifespan=lifespan)
 class RankRequest(BaseModel):
     query: str
     images: list[str]
+    prefer_animation: bool = False
+
+
+STYLE_POS = "a 2D animated cartoon frame"
+STYLE_NEG = "a real-life live-action photograph of real people"
+_style_vec = None
+
+
+def style_vector() -> np.ndarray:
+    """pos_emb - neg_emb for the cartoon-vs-live-action probe (computed once)."""
+    global _style_vec
+    if _style_vec is None:
+        pos = l2(embed_text(STYLE_POS)).reshape(-1)
+        neg = l2(embed_text(STYLE_NEG)).reshape(-1)
+        _style_vec = pos - neg
+    return _style_vec
+
+
+def order_indices(scores, is_animated=None):
+    """Indices best first. With is_animated, animated frames come before
+    live-action ones and each group is sorted by score descending."""
+    if is_animated is None:
+        return sorted(range(len(scores)), key=lambda i: -scores[i])
+    return sorted(range(len(scores)), key=lambda i: (not is_animated[i], -scores[i]))
 
 
 def preprocess(b64: str) -> np.ndarray:
@@ -177,5 +201,16 @@ def rank(req: RankRequest):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"could not process request: {exc}") from exc
     scores = (img_emb @ txt_emb.reshape(-1)).astype(float)
-    order = np.argsort(-scores).tolist()
-    return {"query": query, "scores": scores.tolist(), "ranked_indices": order}
+    out = {"query": query, "scores": scores.tolist()}
+    if req.prefer_animation:
+        # Same image embeddings as above: no extra vision pass.
+        with State.lock:
+            vec = style_vector()
+        style = (img_emb @ vec).astype(float).tolist()
+        animated = [s >= 0.0 for s in style]
+        out["style_scores"] = style
+        out["is_animated"] = animated
+        out["ranked_indices"] = order_indices(scores.tolist(), animated)
+    else:
+        out["ranked_indices"] = order_indices(scores.tolist())
+    return out

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 )
 
@@ -33,7 +34,7 @@ func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
 		j(w, map[string]any{"items": []map[string]any{{"id": "L", "name": "TV", "type": "series", "enabled": true}}})
 	})
 	mux.HandleFunc("GET /api/v2/catalog", func(w http.ResponseWriter, r *http.Request) {
-		j(w, map[string]any{"items": []map[string]any{{"content_id": "s", "title": "Molly Show"}}})
+		j(w, map[string]any{"items": []map[string]any{{"content_id": "s", "title": "Molly Show", "genres": []string{"Kids", "Animation"}}}})
 	})
 	mux.HandleFunc("GET /api/v2/catalog/series/s/seasons", func(w http.ResponseWriter, r *http.Request) {
 		j(w, map[string]any{"items": []map[string]any{{"content_id": "sn", "season_number": 1, "title": "S1", "episode_count": 3}}})
@@ -74,11 +75,15 @@ func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
 	return f, silo.New(srv.URL, "key")
 }
 
-type fakeFramer struct{ queries []string }
+type fakeFramer struct {
+	queries []string
+	prefer  []bool
+}
 
-func (f *fakeFramer) BestFrame(_ context.Context, video, query string) ([]byte, error) {
+func (f *fakeFramer) BestFrame(_ context.Context, video, query string, prefer bool) (Frame, error) {
 	f.queries = append(f.queries, query)
-	return []byte("JPG:" + filepath.Base(video)), nil
+	f.prefer = append(f.prefer, prefer)
+	return Frame{JPEG: []byte("JPG:" + filepath.Base(video)), Timestamp: 12.5, CLIPScore: 0.4}, nil
 }
 
 func TestFillerUploadsOnlyMissingAndWritesNothingBesideMedia(t *testing.T) {
@@ -138,5 +143,38 @@ func TestFillerCancelled(t *testing.T) {
 	cancel()
 	if _, err := (&Filler{Config: DefaultConfig(), Silo: c, Log: quiet()}).Run(ctx); err == nil {
 		t.Error("cancelled run must return an error")
+	}
+}
+
+func TestFillerPreferAnimationAndHistory(t *testing.T) {
+	dir := t.TempDir()
+	v2, v3 := filepath.Join(dir, "two.mkv"), filepath.Join(dir, "three.mkv")
+	touch(t, v2)
+	touch(t, v3)
+	_, c := startFake(t, map[string]string{"e2": v2, "e3": v3})
+	hist, _ := history.Open(filepath.Join(dir, "h", "history.json"))
+	cfg := DefaultConfig()
+	cfg.ClipEndpoint = "http://clip.invalid:8099"
+	fr := &fakeFramer{}
+	if _, err := (&Filler{Config: cfg, Silo: c, Frames: fr, Log: quiet(), History: hist}).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fr.prefer) != 2 || !fr.prefer[0] || !fr.prefer[1] {
+		t.Errorf("animated series with CLIP should prefer animation: %v", fr.prefer)
+	}
+	e, ok := hist.Get("e2")
+	if !ok || e.Source != "auto" || e.Timestamp != 12.5 || e.CLIPScore != 0.4 || e.Label != "S01E02" || e.SeriesTitle != "Molly Show" || e.SeriesContentID != "s" {
+		t.Errorf("history: %+v %v", e, ok)
+	}
+	cfg.PreferAnimation = false
+	fr = &fakeFramer{}
+	_, _ = (&Filler{Config: cfg, Silo: c, Frames: fr, Log: quiet()}).Run(context.Background())
+	if len(fr.prefer) != 2 || fr.prefer[0] || fr.prefer[1] {
+		t.Errorf("prefer_animation off: %v", fr.prefer)
+	}
+	fr = &fakeFramer{}
+	_, _ = (&Filler{Config: DefaultConfig(), Silo: c, Frames: fr, Log: quiet()}).Run(context.Background())
+	if len(fr.prefer) != 2 || fr.prefer[0] {
+		t.Errorf("no CLIP endpoint: %v", fr.prefer)
 	}
 }

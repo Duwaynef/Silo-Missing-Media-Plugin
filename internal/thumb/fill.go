@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
 )
 
@@ -25,7 +27,7 @@ type Stats struct {
 
 // Framer produces the best full-quality JPEG for a video.
 type Framer interface {
-	BestFrame(ctx context.Context, video, query string) ([]byte, error)
+	BestFrame(ctx context.Context, video, query string, preferAnimation bool) (Frame, error)
 }
 
 // Filler finds episodes without a still through Silo's API and uploads a
@@ -35,6 +37,8 @@ type Filler struct {
 	Silo   *silo.Client
 	Frames Framer // may be nil in dry-run
 	Log    *slog.Logger
+	// History (optional) records every uploaded still.
+	History *history.Store
 }
 
 // ClipQuery is the CLIP text for an episode.
@@ -98,9 +102,10 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			log.Warn("video file not readable by the plugin", "episode", name, "file", path, "error", err)
 			continue
 		}
-		img, err := f.Frames.BestFrame(ctx, path, ClipQuery(ep.SeriesTitle, ep.Title))
+		prefer := f.Config.PreferAnimation && f.Config.ClipEndpoint != "" && silo.IsAnimatedSeries(ep.SeriesGenres)
+		fr, err := f.Frames.BestFrame(ctx, path, ClipQuery(ep.SeriesTitle, ep.Title), prefer)
 		if err == nil {
-			_, err = f.Silo.UploadStill(ctx, ep.ContentID, img)
+			_, err = f.Silo.UploadStill(ctx, ep.ContentID, fr.JPEG)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -111,6 +116,11 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			continue
 		}
 		st.Uploaded++
+		if herr := f.History.Record(history.Entry{ContentID: ep.ContentID, SeriesContentID: ep.SeriesID, SeriesTitle: ep.SeriesTitle,
+			Label: ep.Label(), Title: ep.Title, Timestamp: fr.Timestamp, Source: "auto", CLIPScore: fr.CLIPScore,
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}); herr != nil {
+			log.Warn("could not record history", "episode", name, "error", herr)
+		}
 		log.Info("still uploaded", "episode", name, "file", path)
 	}
 	return st, nil

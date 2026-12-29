@@ -24,6 +24,11 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
 button:hover:not(:disabled){border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}
 button.primary{background:var(--accent);color:#111;border-color:var(--accent);font-weight:600}
 label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
+.seg{display:flex;margin:0 0 10px}.seg button{flex:1;border-radius:0;padding:6px 8px;font-size:13px}
+.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}.seg button+button{margin-left:-1px}
+.seg button.on{background:var(--accent);color:#111;border-color:var(--accent);font-weight:600}
+.badge.upd{color:var(--accent);border-color:var(--accent)}
+.frame.live img{opacity:.45}.frame .lv{left:4px;right:auto;bottom:auto;top:4px;background:rgba(0,0,0,.8);color:#ddd;font-size:11px}
 #count{color:var(--muted);margin:0 0 8px}
 #skipped{margin:0 0 8px;color:var(--muted);font-size:12px}#skipped summary{cursor:pointer}#skipped ul{margin:4px 0 0;padding-left:18px;word-break:break-word}
 #list{list-style:none;margin:0;padding:0;max-height:70vh;overflow:auto}
@@ -57,7 +62,9 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
     <input id="q" type="search" placeholder="Search show, episode or S01E02" autocomplete="off">
     <button id="refresh" type="button">Refresh</button>
   </div>
-  <div class="row"><label class="chk"><input id="missing" type="checkbox" checked> Missing stills only</label></div>
+  <div class="seg" id="filter" role="group" aria-label="Episode filter">
+    <button type="button" data-f="missing" class="on">Missing</button><button type="button" data-f="updated">Updated by plugin</button><button type="button" data-f="all">All</button>
+  </div>
   <p id="count" aria-live="polite"></p>
   <details id="skipped" hidden></details>
   <ul id="list"></ul>
@@ -81,7 +88,7 @@ const csrf = document.documentElement.dataset.csrfToken || "";
 const base = location.pathname.slice(0, location.pathname.lastIndexOf("/missing-media")) + "/missing-media";
 const $ = id => document.getElementById(id);
 if (window.self === window.top) $("back-link").hidden = false;
-let episodes = [], current = null, loadId = 0, listToken = 0, aborter = null, pollTimer = null;
+let filterMode = "missing", episodes = [], current = null, loadId = 0, listToken = 0, aborter = null, pollTimer = null;
 
 async function api(path, opts) {
   const res = await fetch(base + path, opts);
@@ -102,7 +109,7 @@ async function loadList(force) {
   const my = ++listToken;
   clearTimeout(pollTimer);
   $("count").textContent = "Loading…"; $("skipped").hidden = true;
-  const params = new URLSearchParams({q: $("q").value.trim(), missing_only: $("missing").checked ? "true" : "false"});
+  const params = new URLSearchParams({q: $("q").value.trim(), filter: filterMode});
   if (force) params.set("refresh", "1");
   try {
     const d = await api("/api/episodes?" + params);
@@ -139,6 +146,11 @@ function renderSkipped(d) {
   for (const e of errs) { const li = document.createElement("li"); li.textContent = e; ul.append(li); }
   el.append(ul);
 }
+function fmtTime(sec) {
+  const t = Math.max(0, Math.floor(sec || 0)), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
+  const p = n => String(n).padStart(2, "0");
+  return h ? h + ":" + p(m) + ":" + p(s) : p(m) + ":" + p(s);
+}
 function renderList() {
   const ul = $("list"); ul.replaceChildren();
   for (const ep of episodes) {
@@ -149,7 +161,12 @@ function renderList() {
     const sm = document.createElement("small"); sm.textContent = ep.series_title;
     nm.append(b, sm);
     const badge = document.createElement("span");
-    badge.className = "badge " + (ep.has_still ? "has" : "miss"); badge.textContent = ep.has_still ? "Has still" : "Missing";
+    if (ep.history) {
+      badge.className = "badge upd"; badge.textContent = (ep.history.source === "manual" ? "Manual" : "Auto") + " · " + fmtTime(ep.history.timestamp);
+      badge.title = "Updated by the plugin " + (ep.history.updated_at || "") + ". Click to pick a better frame.";
+    } else {
+      badge.className = "badge " + (ep.has_still ? "has" : "miss"); badge.textContent = ep.has_still ? "Has still" : "Missing";
+    }
     li.append(nm, badge);
     li.onclick = () => select(ep);
     ul.append(li);
@@ -189,7 +206,7 @@ async function roll() {
           const img = document.createElement("img"); img.src = f.image_data_url; img.alt = f.label;
           const lab = document.createElement("span"); lab.textContent = f.label;
           t.btn.append(img, lab); t.btn.title = "Upload this frame to Silo as the still";
-          t.btn.onclick = () => save(ep, f, t.btn);
+          t.btn.onclick = () => save(ep, f, t.btn, t);
         } catch (e) {
           if (stale() || e.name === "AbortError") return;
           failed++;
@@ -207,7 +224,7 @@ async function roll() {
     if (p.clip_enabled) {
       setStatus("Ranking frames with CLIP…", "muted");
       try {
-        const r = await post("/api/rank", {query: p.clip_query, images: ok.map(t => t.data.image_data_url)}, ac.signal);
+        const r = await post("/api/rank", {query: p.clip_query, images: ok.map(t => t.data.image_data_url), prefer_animation: !!p.prefer_animation}, ac.signal);
         if (stale()) return;
         if (r.clip_used && r.scores && r.scores.length === ok.length) {
           ok.forEach((t, i) => {
@@ -215,9 +232,18 @@ async function roll() {
             const sc = document.createElement("span"); sc.className = "sc"; sc.textContent = Math.round(t.score * 100) + "% match"; sc.title = "CLIP similarity " + t.score.toFixed(3);
             t.btn.append(sc);
           });
-          [...ok].sort((a, b) => b.score - a.score).forEach(t => $("grid").append(t.btn));
+          const styled = p.prefer_animation && r.is_animated && r.is_animated.length === ok.length;
+          if (styled) ok.forEach((t, i) => {
+            t.animated = r.is_animated[i];
+            if (!t.animated) {
+              t.btn.classList.add("live");
+              const lv = document.createElement("span"); lv.className = "lv"; lv.textContent = "Live-action"; lv.title = "CLIP style score " + r.style_scores[i].toFixed(3);
+              t.btn.append(lv);
+            }
+          });
+          [...ok].sort((a, b) => (styled ? (b.animated - a.animated) : 0) || b.score - a.score).forEach(t => $("grid").append(t.btn));
           tiles.filter(t => !t.loaded).forEach(t => $("grid").append(t.btn));
-          note = ' Ranked by CLIP for "' + (r.query || p.clip_query) + '".';
+          note = ' Ranked by CLIP for "' + (r.query || p.clip_query) + '".' + (styled ? " Cartoon frames first; live-action frames are dimmed." : "");
         } else note = " CLIP unavailable (" + (r.clip_error || "no scores returned") + "); frames are in time order.";
       } catch (e) {
         if (stale() || e.name === "AbortError") return;
@@ -229,21 +255,27 @@ async function roll() {
   } catch (e) { if (!stale() && e.name !== "AbortError") setStatus(e.message, "err"); }
   finally { if (!stale()) $("reroll").disabled = false; }
 }
-async function save(ep, f, btn) {
+async function save(ep, f, btn, tile) {
   setStatus("Uploading " + f.label + " to Silo…", "muted");
   document.querySelectorAll(".frame").forEach(x => x.disabled = true);
   try {
-    const d = await post("/api/save", {content_id: ep.content_id, timestamp: f.timestamp});
+    const d = await post("/api/save", {content_id: ep.content_id, timestamp: f.timestamp, clip_score: (tile && tile.score) || 0});
     document.querySelectorAll(".frame.saved").forEach(x => x.classList.remove("saved"));
     btn.classList.add("saved");
-    ep.has_still = true; renderList();
+    ep.has_still = true;
+    ep.history = {source: "manual", timestamp: f.timestamp, clip_score: (tile && tile.score) || 0, updated_at: new Date().toISOString()};
+    renderList();
     setStatus("Uploaded " + f.label + " to Silo as the episode still.", "ok");
   } catch (e) { setStatus("Upload failed: " + e.message, "err"); }
   finally { document.querySelectorAll(".frame").forEach(x => x.disabled = false); }
 }
 let timer;
 $("q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => loadList(false), 250); });
-$("missing").addEventListener("change", () => loadList(false));
+document.querySelectorAll("#filter button").forEach(b => b.addEventListener("click", () => {
+  filterMode = b.dataset.f;
+  document.querySelectorAll("#filter button").forEach(x => x.classList.toggle("on", x === b));
+  loadList(false);
+}));
 $("refresh").addEventListener("click", () => loadList(true));
 $("reroll").addEventListener("click", roll);
 $("gridsel").addEventListener("change", roll);

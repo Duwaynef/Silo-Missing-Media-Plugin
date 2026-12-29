@@ -29,7 +29,7 @@ const (
 	maxPages     = 1000
 	maxBodyBytes = 32 << 20
 	crawlWorkers = 3
-	maxRetries   = 2
+	maxRetries   = 4
 )
 
 // flexInt decodes a JSON number that Silo may send as an int, a float, a
@@ -130,8 +130,62 @@ type Library struct {
 
 // Series is a TV series in a library.
 type Series struct {
-	ContentID string `json:"content_id"`
-	Title     string `json:"title"`
+	ContentID string   `json:"content_id"`
+	Title     string   `json:"title"`
+	Genres    []string `json:"-"`
+}
+
+// UnmarshalJSON reads genres leniently: Silo sends a list of strings, but a
+// list of {"name": ...} objects, a single string or null are accepted too.
+func (s *Series) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		ContentID string          `json:"content_id"`
+		Title     string          `json:"title"`
+		Genres    json.RawMessage `json:"genres"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	s.ContentID, s.Title, s.Genres = raw.ContentID, raw.Title, parseGenres(raw.Genres)
+	return nil
+}
+
+func parseGenres(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var strs []string
+	if json.Unmarshal(raw, &strs) == nil {
+		return strs
+	}
+	var one string
+	if json.Unmarshal(raw, &one) == nil && one != "" {
+		return []string{one}
+	}
+	var objs []struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(raw, &objs) == nil {
+		var out []string
+		for _, o := range objs {
+			if o.Name != "" {
+				out = append(out, o.Name)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// IsAnimatedSeries reports whether genres mark a series as a cartoon.
+func IsAnimatedSeries(genres []string) bool {
+	for _, g := range genres {
+		switch strings.ToLower(strings.TrimSpace(g)) {
+		case "animation", "animated", "anime", "cartoon":
+			return true
+		}
+	}
+	return false
 }
 
 // Season is one season of a series.
@@ -147,15 +201,17 @@ type Season struct {
 
 // Episode is one episode with its still state.
 type Episode struct {
-	ContentID       string `json:"content_id"`
-	SeriesID        string `json:"series_id"`
-	SeriesTitle     string `json:"series_title"`
-	SeasonNumber    int    `json:"season_number"`
-	EpisodeNumber   int    `json:"episode_number"`
-	Title           string `json:"title"`
-	StillURL        string `json:"still_url"`
-	HasEpisodeStill bool   `json:"has_still"`
-	LibraryID       string `json:"library_id,omitempty"`
+	ContentID   string `json:"content_id"`
+	SeriesID    string `json:"series_id"`
+	SeriesTitle string `json:"series_title"`
+	// SeriesGenres are the genres of the parent series.
+	SeriesGenres    []string `json:"-"`
+	SeasonNumber    int      `json:"season_number"`
+	EpisodeNumber   int      `json:"episode_number"`
+	Title           string   `json:"title"`
+	StillURL        string   `json:"still_url"`
+	HasEpisodeStill bool     `json:"has_still"`
+	LibraryID       string   `json:"library_id,omitempty"`
 	// EpisodeNumberEnd is the last episode of a multi-episode file (S01E05-E06).
 	EpisodeNumberEnd int
 	// Files are the local files Silo has for the episode; empty means unripped.
@@ -205,7 +261,7 @@ func (c *Client) base() (string, error) {
 
 // do sends a request and returns the body of a 2xx answer. Body-less (GET)
 // requests are retried up to maxRetries times on 429/502/503/504, honoring
-// Retry-After or backing off 250ms then 750ms.
+// Retry-After (up to 8s) or backing off 250ms, 750ms, 1.5s, 3s.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, contentType string, profile bool) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		data, retryAfter, err := c.doOnce(ctx, method, path, query, body, contentType, profile)
@@ -213,8 +269,8 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if err == nil || body != nil || attempt >= maxRetries || !errors.As(err, &ae) || !retryable(ae.Status) {
 			return data, err
 		}
-		wait := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}[attempt]
-		if retryAfter > 0 && retryAfter <= 5*time.Second {
+		wait := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 1500 * time.Millisecond, 3000 * time.Millisecond}[attempt]
+		if retryAfter > 0 && retryAfter <= 8*time.Second {
 			wait = retryAfter
 		}
 		slog.Warn("silo request will be retried", "path", path, "status", ae.Status, "attempt", attempt+1, "wait", wait)
@@ -579,6 +635,7 @@ func (c *Client) seriesEpisodes(ctx context.Context, s Series, libraryID string)
 		}
 		for i := range eps {
 			eps[i].SeriesTitle = s.Title
+			eps[i].SeriesGenres = s.Genres
 			eps[i].LibraryID = libraryID
 		}
 		out = append(out, eps...)
