@@ -74,6 +74,8 @@ type Handler struct {
 	// History records stills uploaded through the picker; when nil the default
 	// file (history.DefaultPath) is opened on first use.
 	History *history.Store
+	// TaskStatus reports the background scheduled auto-fill run; optional.
+	TaskStatus func() TaskStatusSnapshot
 
 	histOnce sync.Once
 
@@ -391,17 +393,40 @@ type apiHistory struct {
 	UpdatedAt string  `json:"updated_at"`
 }
 
+// TaskStatusSnapshot is the state of the background auto-fill run.
+type TaskStatusSnapshot struct {
+	Running         bool   `json:"running"`
+	StartedAt       string `json:"started_at,omitempty"`
+	FinishedAt      string `json:"finished_at,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	Uploaded        int    `json:"uploaded"`
+	Failed          int    `json:"failed"`
+	EpisodesChecked int    `json:"episodes_checked"`
+	Limited         bool   `json:"limited"`
+}
+
+// episodesJSON attaches the background-run status to an episodes response.
+func (h *Handler) episodesJSON(r episodesResponse) *pluginv1.HandleHTTPResponse {
+	if h.TaskStatus != nil {
+		if st := h.TaskStatus(); st.Running || st.FinishedAt != "" {
+			r.TaskStatus = &st
+		}
+	}
+	return jsonResp(http.StatusOK, r)
+}
+
 type episodesResponse struct {
-	Episodes      []apiEpisode `json:"episodes"`
-	Total         int          `json:"total"`
-	Missing       int          `json:"missing"`
-	Configured    bool         `json:"configured"`
-	Loading       bool         `json:"loading,omitempty"`
-	Progress      string       `json:"progress,omitempty"`
-	Warnings      int          `json:"warnings,omitempty"`
-	SkippedErrors []string     `json:"skipped_errors,omitempty"`
-	Message       string       `json:"message,omitempty"`
-	Refreshing    bool         `json:"refreshing,omitempty"`
+	TaskStatus    *TaskStatusSnapshot `json:"task_status,omitempty"`
+	Episodes      []apiEpisode        `json:"episodes"`
+	Total         int                 `json:"total"`
+	Missing       int                 `json:"missing"`
+	Configured    bool                `json:"configured"`
+	Loading       bool                `json:"loading,omitempty"`
+	Progress      string              `json:"progress,omitempty"`
+	Warnings      int                 `json:"warnings,omitempty"`
+	SkippedErrors []string            `json:"skipped_errors,omitempty"`
+	Message       string              `json:"message,omitempty"`
+	Refreshing    bool                `json:"refreshing,omitempty"`
 }
 
 func (h *Handler) historyStore() *history.Store {
@@ -419,7 +444,7 @@ func (h *Handler) historyStore() *history.Store {
 func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
 	cfg := h.config()
 	if strings.TrimSpace(cfg.APIKey) == "" {
-		return jsonResp(http.StatusOK, episodesResponse{Episodes: []apiEpisode{}, Configured: false,
+		return h.episodesJSON(episodesResponse{Episodes: []apiEpisode{}, Configured: false,
 			Message: "Set your Silo API key in Missing Media plugin settings to load episodes."})
 	}
 	refresh := queryValue(req, "refresh")
@@ -455,7 +480,7 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 		}
 	}
 	if !l.finished() {
-		return jsonResp(http.StatusOK, episodesResponse{Episodes: []apiEpisode{}, Configured: true, Loading: true,
+		return h.episodesJSON(episodesResponse{Episodes: []apiEpisode{}, Configured: true, Loading: true,
 			Progress: fmt.Sprintf("%d/%d series", l.done.Load(), l.total.Load())})
 	}
 	if l.err != nil {
@@ -510,7 +535,7 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 			return ta.After(tb)
 		})
 	}
-	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs,
+	return h.episodesJSON(episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs,
 		Refreshing: refreshing, Progress: progress})
 }
 

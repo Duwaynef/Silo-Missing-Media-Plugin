@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/config"
@@ -112,8 +113,14 @@ func TestRunDryRunAndUnknownTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := resp.GetOutput().GetFields()["would_upload"].GetNumberValue(); got != 1 {
-		t.Errorf("would_upload = %v, output %v", got, resp.GetOutput())
+	if got := resp.GetOutput().GetFields()["status"].GetStringValue(); got != "started" {
+		t.Errorf("status = %q, output %v", got, resp.GetOutput())
+	}
+	for i := 0; i < 400 && s.taskStatus().Running; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := s.taskStatus(); st.Running || st.FinishedAt == "" || st.LastError != "" || st.EpisodesChecked != 1 {
+		t.Errorf("background run status = %+v", st)
 	}
 	if _, err := s.Run(context.Background(), &pluginv1.RunScheduledTaskRequest{TaskKey: "nope"}); err == nil {
 		t.Error("unknown task should error")
@@ -135,7 +142,7 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.6.0" {
+	if version != "0.6.1" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{

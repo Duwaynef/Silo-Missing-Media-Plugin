@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/history"
 	"github.com/Duwaynef/Silo-Missing-Media-Plugin/internal/silo"
@@ -23,7 +26,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.6.0"
+var version = "0.6.1"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -35,16 +38,56 @@ type server struct {
 	web *webui.Handler
 	// hist is the one history store shared by the scheduled task and the web UI.
 	hist *history.Store
+
+	// base is the parent of background runs; it is canceled on SIGINT/SIGTERM.
+	base context.Context
+	// newFiller builds the filler for a background run; overridden in tests.
+	newFiller func(cfg thumb.Config, log *slog.Logger) (runner, error)
+
+	runMu sync.Mutex
+	run   runState
+}
+
+// runTimeout is the safety cap on one background run.
+const runTimeout = 4 * time.Hour
+
+type runner interface {
+	Run(ctx context.Context) (thumb.Stats, error)
+}
+
+// runState is the background scheduled run, guarded by server.runMu.
+type runState struct {
+	running    bool
+	startedAt  time.Time
+	finishedAt time.Time
+	lastErr    string
+	lastStats  thumb.Stats
+}
+
+func (s *server) taskStatus() webui.TaskStatusSnapshot {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	st := webui.TaskStatusSnapshot{Running: s.run.running, LastError: s.run.lastErr,
+		Uploaded: s.run.lastStats.Uploaded, Failed: s.run.lastStats.Failed,
+		EpisodesChecked: s.run.lastStats.Checked, Limited: s.run.lastStats.Limited}
+	if !s.run.startedAt.IsZero() {
+		st.StartedAt = s.run.startedAt.UTC().Format(time.RFC3339)
+	}
+	if !s.run.finishedAt.IsZero() {
+		st.FinishedAt = s.run.finishedAt.UTC().Format(time.RFC3339)
+	}
+	return st
 }
 
 func newServer() *server {
-	s := &server{cfg: thumb.DefaultConfig()}
+	s := &server{cfg: thumb.DefaultConfig(), base: context.Background()}
+	s.newFiller = s.defaultFiller
 	hist, err := history.Open(history.DefaultPath())
 	if err != nil {
 		slog.Warn("could not read update history", "error", err)
 	}
 	s.hist = hist
-	s.web = &webui.Handler{Config: s.config, History: s.hist}
+	s.web = &webui.Handler{Config: s.config, History: s.hist, TaskStatus: s.taskStatus}
 	return s
 }
 
@@ -57,7 +100,7 @@ func (s *server) config() thumb.Config {
 // Handle serves the admin UI and API routes (http_routes.v1).
 func (s *server) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*pluginv1.HandleHTTPResponse, error) {
 	if s.web == nil {
-		s.web = &webui.Handler{Config: s.config, History: s.hist}
+		s.web = &webui.Handler{Config: s.config, History: s.hist, TaskStatus: s.taskStatus}
 	}
 	return s.web.Handle(ctx, req), nil
 }
@@ -75,18 +118,7 @@ func matchesTaskID(got, want string) bool {
 	return got == want || strings.HasSuffix(got, ":"+want)
 }
 
-func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest) (*pluginv1.RunScheduledTaskResponse, error) {
-	if key := req.GetTaskKey(); key != "" && !matchesTaskID(key, taskID) {
-		return nil, fmt.Errorf("unknown task %q", key)
-	}
-	s.mu.RLock()
-	cfg := s.cfg
-	s.mu.RUnlock()
-	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-
-	if cfg.APIKey == "" {
-		return nil, errors.New("no Silo API key configured; create an admin API key in Silo and set it in the plugin's Silo API settings")
-	}
+func (s *server) defaultFiller(cfg thumb.Config, log *slog.Logger) (runner, error) {
 	filler := &thumb.Filler{Config: cfg, Silo: silo.New(cfg.SiloOrigin, cfg.APIKey), Log: log, History: s.hist}
 	if !cfg.DryRun {
 		tools, err := thumb.ResolveTools(cfg.FFmpegPath, cfg.FFprobePath)
@@ -98,21 +130,73 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 			QualityFilter:   cfg.QualityFilter, ClipEndpoint: cfg.ClipEndpoint, ClipCandidates: cfg.ClipCandidates, Log: log,
 		}
 	}
-	st, err := filler.Run(ctx)
-	log.Info("run finished", "libraries", st.Libraries, "series", st.Series, "episodes_checked", st.Checked,
-		"already_had_still", st.HadStill, "uploaded", st.Uploaded, "would_upload", st.WouldMake, "failed", st.Failed, "unripped_skipped", st.Unripped, "limited", st.Limited)
+	return filler, nil
+}
+
+// Run starts the auto-fill in the background and returns at once: Silo cuts
+// RunTask calls off after 10 seconds, far less than a library scan needs.
+func (s *server) Run(_ context.Context, req *pluginv1.RunScheduledTaskRequest) (*pluginv1.RunScheduledTaskResponse, error) {
+	if key := req.GetTaskKey(); key != "" && !matchesTaskID(key, taskID) {
+		return nil, fmt.Errorf("unknown task %q", key)
+	}
+	s.mu.RLock()
+	cfg := s.cfg
+	s.mu.RUnlock()
+	if cfg.APIKey == "" {
+		return nil, errors.New("no Silo API key configured; create an admin API key in Silo and set it in the plugin's Silo API settings")
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	s.runMu.Lock()
+	if s.run.running {
+		started := s.run.startedAt
+		s.runMu.Unlock()
+		return runResponse("already_running", started), nil
+	}
+	mk := s.newFiller
+	if mk == nil {
+		mk = s.defaultFiller
+	}
+	filler, err := mk(cfg, log)
 	if err != nil {
+		s.runMu.Unlock()
 		return nil, err
 	}
-	out, _ := structpb.NewStruct(map[string]any{
-		"libraries": st.Libraries, "episodes_checked": st.Checked, "already_had_still": st.HadStill,
-		"uploaded": st.Uploaded, "would_upload": st.WouldMake, "failed": st.Failed,
-	})
-	return &pluginv1.RunScheduledTaskResponse{Output: out}, nil
+	now := time.Now()
+	s.run.running, s.run.startedAt = true, now
+	s.runMu.Unlock()
+
+	base := s.base
+	if base == nil {
+		base = context.Background()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(base, runTimeout)
+		defer cancel()
+		st, err := filler.Run(ctx)
+		s.runMu.Lock()
+		s.run.running, s.run.finishedAt, s.run.lastStats, s.run.lastErr = false, time.Now(), st, ""
+		if err != nil {
+			s.run.lastErr = err.Error()
+		}
+		s.runMu.Unlock()
+		log.Info("run finished", "libraries", st.Libraries, "series", st.Series, "episodes_checked", st.Checked,
+			"already_had_still", st.HadStill, "uploaded", st.Uploaded, "would_upload", st.WouldMake, "failed", st.Failed,
+			"unripped_skipped", st.Unripped, "limited", st.Limited, "error", err)
+	}()
+	return runResponse("started", now), nil
+}
+
+func runResponse(status string, started time.Time) *pluginv1.RunScheduledTaskResponse {
+	out, _ := structpb.NewStruct(map[string]any{"status": status, "started_at": started.UTC().Format(time.RFC3339)})
+	return &pluginv1.RunScheduledTaskResponse{Output: out}
 }
 
 func main() {
 	s := newServer()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	s.base = ctx
 	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{
 		ScheduledTask: s,
 		HttpRoutes:    s,

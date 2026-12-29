@@ -55,7 +55,7 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 </style>
 </head>
 <body>
-<header><a id="back-link" href="/admin/plugins" target="_top" hidden>← Back to Silo</a><h1>Missing Media</h1><p>Pick the still frame for each episode. Stills are uploaded straight to Silo.</p></header>
+<header><a id="back-link" href="/admin/plugins" target="_top" hidden>← Back to Silo</a><h1>Missing Media</h1><p>Pick the still frame for each episode. Stills are uploaded straight to Silo.</p><p id="taskstat" class="muted" hidden></p></header>
 <main>
 <section class="panel">
   <div class="row">
@@ -110,6 +110,17 @@ const post = (path, body, signal) => api(path, {method: "POST", headers: {"Conte
 const epCode = ep => ep.label || ("S" + String(ep.season_number).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0"));
 function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || ""; s.className = cls || ""; }
 
+function renderTaskStatus(t) {
+  const el = $("taskstat");
+  if (!t) { el.hidden = true; return; }
+  if (t.running) el.textContent = "Auto-fill running…";
+  else {
+    const ago = Math.max(0, Math.round((Date.now() - Date.parse(t.finished_at)) / 60000));
+    el.textContent = t.last_error ? "Last auto-fill failed: " + t.last_error
+      : "Last auto-fill: " + t.uploaded + " uploaded, " + t.failed + " failed · " + (ago < 1 ? "just now" : ago + "m ago");
+  }
+  el.hidden = false;
+}
 async function loadList(force) {
   const my = ++listToken;
   clearTimeout(pollTimer);
@@ -119,6 +130,7 @@ async function loadList(force) {
   try {
     const d = await api("/api/episodes?" + params);
     if (my !== listToken) return;
+    renderTaskStatus(d.task_status);
     episodes = d.episodes || [];
     if (!d.configured) {
       renderList();
