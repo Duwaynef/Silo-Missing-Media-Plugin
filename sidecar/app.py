@@ -75,7 +75,6 @@ def load_models():
         State.bos_id = token_id(tok, "<|startoftext|>", 49406)
         State.eos_id = token_id(tok, "<|endoftext|>", 49407)
         State.pad_id = State.eos_id
-        tok.enable_truncation(max_length=CONTEXT_LEN)
         State.tokenizer = tok
         State.ready = True
     except Exception as exc:  # noqa: BLE001 - surfaced through /health
@@ -115,16 +114,21 @@ def l2(x: np.ndarray) -> np.ndarray:
     return x / np.clip(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12, None)
 
 
+def build_ids(ids, bos_id: int, eos_id: int, pad_id: int, length: int = CONTEXT_LEN):
+    """Pure-Python BOS/EOS wrapping, truncation and padding. Returns (ids, real_len).
+
+    Drops any BOS/EOS the tokenizer already added, then emits
+    [BOS] + body[:length-2] + [EOS] + padding, so EOS always survives truncation.
+    """
+    body = [i for i in ids if i not in (bos_id, eos_id)][: length - 2]
+    out = [bos_id] + body + [eos_id]
+    n = len(out)
+    return out + [pad_id] * (length - n), n
+
+
 def embed_text(text: str) -> np.ndarray:
-    ids = list(State.tokenizer.encode(text).ids)
-    # Add BOS/EOS only if the tokenizer's post-processor did not already.
-    if not ids or ids[0] != State.bos_id:
-        ids = [State.bos_id] + ids
-    ids = ids[:CONTEXT_LEN]
-    if State.eos_id not in ids:
-        ids = ids[: CONTEXT_LEN - 1] + [State.eos_id]
-    n = len(ids)
-    ids = ids + [State.pad_id] * (CONTEXT_LEN - n)
+    enc = State.tokenizer.encode(text)
+    ids, n = build_ids(list(enc.ids), State.bos_id, State.eos_id, State.pad_id)
     arr = np.array([ids], dtype=np.int64)
     inputs = {i.name: arr for i in State.text.get_inputs()}
     if "attention_mask" in inputs:

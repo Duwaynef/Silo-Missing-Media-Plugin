@@ -8,6 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY app.py .
+RUN python -c "import app; assert hasattr(app, 'app')"
 
 VOLUME /models
 EXPOSE 8099
