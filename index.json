@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "community.silo-missing-media",
-        "version": "0.4.3",
+        "version": "0.5.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -69,7 +69,7 @@
             "key": "thumbnails",
             "title": "Episode thumbnails",
             "description": "How stills are generated. Frames are uploaded to Silo; nothing is written to the media folders.",
-            "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18}}}",
+            "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18},\"prefer_animation\":{\"type\":\"boolean\",\"default\":true}}}",
             "admin_form": {
               "fields": [
                 {
@@ -124,6 +124,13 @@
                   "description": "Frames extracted and ranked per episode in the scheduled task when CLIP is enabled (9-48).",
                   "control": 4,
                   "default_value": 18
+                },
+                {
+                  "key": "prefer_animation",
+                  "label": "Prefer cartoon frames for animated series",
+                  "description": "With the CLIP sidecar on, animated series (genre Animation, Anime or Cartoon) get a cartoon frame instead of a live-action intro or credits frame.",
+                  "control": 5,
+                  "default_value": true
                 },
                 {
                   "key": "dry_run",
@@ -231,15 +238,15 @@
         }
       },
       "repo_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
-      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.4.3/checksums.txt",
+      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.5.0/checksums.txt",
       "binaries": {
         "linux/amd64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.4.3/plugin-linux-amd64",
-          "checksum": "6fba9e9040af01cd5786dde375bd9ab1b7b6b7f0e5c74def0228b28d2b208823"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.5.0/plugin-linux-amd64",
+          "checksum": "d92679092067ca250ad3d8024bfd022858a5afd3a2bb79111a5c2c5d23d1cc0d"
         },
         "linux/arm64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.4.3/plugin-linux-arm64",
-          "checksum": "94e6a23fd0408a9e7d8715c2896edbbcea265722c5a0ea2441c1ad3b58cca981"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.5.0/plugin-linux-arm64",
+          "checksum": "f31aed63b6531337bd48bf7259b7114628136da0fa3311434de5b6eb61c67b22"
         }
       }
     }
