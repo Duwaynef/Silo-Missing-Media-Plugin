@@ -11,8 +11,8 @@
 html[data-theme=cinema-light]{--bg:#f4f4f6;--panel:#fff;--panel2:#ececf1;--line:#d8d8e0;--text:#1c1c21;--muted:#5f5f6e}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{padding:16px 20px;border-bottom:1px solid var(--line)}
-#back-link{display:inline-block;margin-bottom:6px;color:var(--muted);text-decoration:none;font-size:13px}#back-link:hover{color:var(--accent)}
+header{padding:20px 20px 16px;border-bottom:1px solid var(--line)}
+#back-link{display:inline-block;margin:0 0 8px;line-height:1.4;color:var(--muted);text-decoration:none;font-size:13px}#back-link:hover{color:var(--accent)}
 header h1{margin:0;font-size:18px}header p{margin:2px 0 0;color:var(--muted)}
 main{display:grid;grid-template-columns:minmax(280px,380px) 1fr;gap:16px;padding:16px 20px;align-items:start}
 @media(max-width:800px){main{grid-template-columns:1fr}}
@@ -39,6 +39,9 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 .frame img{display:block;width:100%;height:auto}
 .frame span{position:absolute;left:4px;bottom:4px;background:rgba(0,0,0,.75);color:#fff;font-size:12px;padding:1px 6px;border-radius:4px}
 .frame .sc{left:auto;right:4px;bottom:auto;top:4px;background:rgba(229,160,13,.9);color:#111;font-weight:600}
+.frame.ph{min-height:90px;aspect-ratio:16/9;cursor:default;color:var(--muted);display:flex;align-items:center;justify-content:center;background:var(--panel2)}
+.frame.ph .msg{position:static;background:none;color:inherit;text-align:center;padding:4px}
+.frame.fail .msg{color:var(--bad)}
 .frame:hover{border-color:var(--accent)}.frame.saved{border-color:var(--ok)}
 #status{min-height:20px;margin:6px 0 10px}
 .ok{color:var(--ok)}.err{color:var(--bad)}.muted{color:var(--muted)}
@@ -76,7 +79,7 @@ const csrf = document.documentElement.dataset.csrfToken || "";
 const base = location.pathname.slice(0, location.pathname.lastIndexOf("/missing-media")) + "/missing-media";
 const $ = id => document.getElementById(id);
 if (window.self === window.top) $("back-link").hidden = false;
-let episodes = [], current = null, token = 0, listToken = 0;
+let episodes = [], current = null, loadId = 0, listToken = 0, aborter = null;
 
 async function api(path, opts) {
   const res = await fetch(base + path, opts);
@@ -89,7 +92,7 @@ async function api(path, opts) {
   }
   return data;
 }
-const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...body, csrf_token: csrf})});
+const post = (path, body, signal) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...body, csrf_token: csrf}), signal});
 function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || ""; s.className = cls || ""; }
 
 async function loadList(force) {
@@ -133,25 +136,75 @@ function select(ep) { current = ep; renderList(); $("title").textContent = ep.fi
 
 async function roll() {
   if (!current) return;
-  const my = ++token, ep = current;
+  const my = ++loadId, ep = current;
+  if (aborter) aborter.abort();
+  const ac = aborter = new AbortController();
+  const stale = () => my !== loadId;
   const grid = parseInt($("gridsel").value, 10);
   $("grid").className = "g" + grid; $("grid").replaceChildren();
-  $("reroll").disabled = true; setStatus("Extracting " + grid * grid + " frames…", "muted");
+  $("reroll").disabled = true; setStatus("Probing video…", "muted");
   try {
-    const d = await post("/api/preview", {video_path: ep.path, grid});
-    if (my !== token) return;
-    for (const f of d.frames) {
-      const btn = document.createElement("button"); btn.type = "button"; btn.className = "frame"; btn.title = "Save this frame as the thumbnail";
-      const img = document.createElement("img"); img.src = f.image_data_url; img.alt = f.label;
-      const lab = document.createElement("span"); lab.textContent = f.label;
-      btn.append(img, lab);
-      if (d.clip_used) { const sc = document.createElement("span"); sc.className = "sc"; sc.textContent = Math.round(f.score * 100) + "% match"; sc.title = "CLIP similarity " + f.score.toFixed(3); btn.append(sc); } btn.onclick = () => save(ep, f, btn); $("grid").append(btn);
+    const p = await post("/api/probe", {video_path: ep.path, grid}, ac.signal);
+    if (stale()) return;
+    const tiles = p.timestamps.map(ts => {
+      const btn = document.createElement("button"); btn.type = "button"; btn.className = "frame ph"; btn.disabled = true;
+      const msg = document.createElement("span"); msg.className = "msg"; msg.textContent = "Loading…"; btn.append(msg);
+      $("grid").append(btn);
+      return {ts, btn, loaded: false, data: null, score: null};
+    });
+    let next = 0, done = 0, failed = 0;
+    const progress = () => setStatus("Loaded " + (done - failed) + "/" + tiles.length + " frames…" + (failed ? " (" + failed + " failed)" : ""), "muted");
+    progress();
+    const worker = async () => {
+      while (next < tiles.length && !stale()) {
+        const t = tiles[next++];
+        try {
+          const f = await post("/api/frame", {video_path: ep.path, timestamp: t.ts}, ac.signal);
+          if (stale()) return;
+          t.data = f; t.loaded = true;
+          t.btn.replaceChildren(); t.btn.className = "frame"; t.btn.disabled = false;
+          const img = document.createElement("img"); img.src = f.image_data_url; img.alt = f.label;
+          const lab = document.createElement("span"); lab.textContent = f.label;
+          t.btn.append(img, lab); t.btn.title = "Save this frame as the thumbnail";
+          t.btn.onclick = () => save(ep, f, t.btn);
+        } catch (e) {
+          if (stale() || e.name === "AbortError") return;
+          failed++;
+          t.btn.replaceChildren(); t.btn.className = "frame ph fail";
+          const msg = document.createElement("span"); msg.className = "msg"; msg.textContent = "Failed: " + e.message; t.btn.append(msg);
+        }
+        done++; progress();
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    if (stale()) return;
+    const ok = tiles.filter(t => t.loaded);
+    if (!ok.length) { setStatus("No frames could be loaded. Click New random set to try again.", "err"); return; }
+    let note = "";
+    if (p.clip_enabled) {
+      setStatus("Ranking frames with CLIP…", "muted");
+      try {
+        const r = await post("/api/rank", {query: p.clip_query, images: ok.map(t => t.data.image_data_url)}, ac.signal);
+        if (stale()) return;
+        if (r.clip_used && r.scores && r.scores.length === ok.length) {
+          ok.forEach((t, i) => {
+            t.score = r.scores[i];
+            const sc = document.createElement("span"); sc.className = "sc"; sc.textContent = Math.round(t.score * 100) + "% match"; sc.title = "CLIP similarity " + t.score.toFixed(3);
+            t.btn.append(sc);
+          });
+          [...ok].sort((a, b) => b.score - a.score).forEach(t => $("grid").append(t.btn));
+          tiles.filter(t => !t.loaded).forEach(t => $("grid").append(t.btn));
+          note = ' Ranked by CLIP for "' + (r.query || p.clip_query) + '".';
+        } else note = " CLIP unavailable (" + (r.clip_error || "no scores returned") + "); frames are in time order.";
+      } catch (e) {
+        if (stale() || e.name === "AbortError") return;
+        note = " CLIP unavailable (" + e.message + "); frames are in time order.";
+      }
     }
-    const note = d.clip_used ? ' Ranked by CLIP for "' + d.clip_query + '".' : (d.clip_error ? " CLIP unavailable (" + d.clip_error + "); sorted by image quality." : "");
-    if (note) { setStatus((d.partial ? "Slow storage: showing " + d.frames.length + " frames." : "Click a frame to save it.") + note, d.clip_error || d.partial ? "err" : "muted"); return; }
-    setStatus(d.partial ? "Slow storage: showing " + d.frames.length + " frames that finished in time. Click New random set for more." : "Click a frame to save it as the thumbnail.", d.partial ? "err" : "muted");
-  } catch (e) { if (my === token) setStatus(e.message, "err"); }
-  finally { if (my === token) $("reroll").disabled = false; }
+    const bad = failed ? " " + failed + " frame" + (failed === 1 ? "" : "s") + " failed." : "";
+    setStatus("Click a frame to save it as the thumbnail." + bad + note, (note.includes("unavailable") || failed) ? "err" : "muted");
+  } catch (e) { if (!stale() && e.name !== "AbortError") setStatus(e.message, "err"); }
+  finally { if (!stale()) $("reroll").disabled = false; }
 }
 async function save(ep, f, btn) {
   setStatus("Saving " + f.label + "…", "muted");

@@ -430,3 +430,85 @@ func TestPreviewClipRankingAndFallback(t *testing.T) {
 		t.Errorf("fallback: %d used=%v err=%q frames=%d", r.GetStatusCode(), out.ClipUsed, out.ClipError, len(out.Frames))
 	}
 }
+
+func TestProbeFrameRankRoutes(t *testing.T) {
+	f := newFixture(t)
+	vid := f.ep("Molly S01E01.mkv")
+
+	r := f.post(t, ProbePath, map[string]any{"video_path": vid, "grid": 4})
+	var pr probeResponse
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &pr) != nil || len(pr.Timestamps) != 16 || pr.Duration != 1000 || pr.ClipEnabled || pr.ClipQuery != "Molly" {
+		t.Fatalf("probe: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	for i := 1; i < len(pr.Timestamps); i++ {
+		if pr.Timestamps[i] <= pr.Timestamps[i-1] {
+			t.Errorf("timestamps not ascending: %v", pr.Timestamps)
+		}
+	}
+	if r := f.post(t, ProbePath, map[string]any{"video_path": vid, "grid": 7}); r.GetStatusCode() != 400 {
+		t.Errorf("bad grid: %d", r.GetStatusCode())
+	}
+
+	r = f.post(t, FramePath, map[string]any{"video_path": vid, "timestamp": 125.0})
+	var fr frameResponse
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &fr) != nil || fr.Label != "02:05" || !strings.HasPrefix(fr.ImageDataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("frame: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	if r := f.post(t, FramePath, map[string]any{"video_path": vid, "timestamp": -1}); r.GetStatusCode() != 400 {
+		t.Errorf("negative ts: %d", r.GetStatusCode())
+	}
+	if r := f.post(t, FramePath, map[string]any{"video_path": vid}); r.GetStatusCode() != 400 {
+		t.Errorf("missing ts: %d", r.GetStatusCode())
+	}
+
+	// Path traversal / outside roots rejected on probe and frame.
+	bad := f.tv + "/Molly Show/../../outside.mkv"
+	for _, p := range []string{ProbePath, FramePath} {
+		if r := f.post(t, p, map[string]any{"video_path": bad, "grid": 3, "timestamp": 1}); r.GetStatusCode() != 400 {
+			t.Errorf("%s traversal: %d", p, r.GetStatusCode())
+		}
+	}
+
+	// Admin + CSRF.
+	for _, p := range []string{ProbePath, FramePath, RankPath} {
+		r := f.h.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "POST", Path: p, Headers: adminHeaders(), Body: []byte(`{"csrf_token":"bad"}`)})
+		if r.GetStatusCode() != 403 {
+			t.Errorf("%s bad csrf: %d", p, r.GetStatusCode())
+		}
+		r = f.h.Handle(context.Background(), &pluginv1.HandleHTTPRequest{Method: "POST", Path: p, Headers: map[string]string{"X-Silo-User-Id": "2", "X-Silo-User-Role": "user"}, Body: []byte(`{}`)})
+		if r.GetStatusCode() != 403 {
+			t.Errorf("%s non-admin: %d", p, r.GetStatusCode())
+		}
+	}
+
+	// Rank: no endpoint.
+	imgs := []string{fr.ImageDataURL, fr.ImageDataURL}
+	r = f.post(t, RankPath, map[string]any{"query": "Molly", "images": imgs})
+	var rk rankResponse
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &rk) != nil || rk.ClipUsed || len(rk.Scores) != 0 {
+		t.Fatalf("rank no endpoint: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"scores": []float64{0.2, 0.9}})
+	}))
+	defer srv.Close()
+	base := f.h.Config
+	f.h.Config = func() thumb.Config { c := base(); c.ClipEndpoint = srv.URL; return c }
+	r = f.post(t, RankPath, map[string]any{"query": "Molly", "images": imgs})
+	rk = rankResponse{}
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &rk) != nil || !rk.ClipUsed || len(rk.Scores) != 2 || rk.Scores[1] != 0.9 || rk.Query != "Molly" {
+		t.Fatalf("rank ok: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+	if r := f.post(t, RankPath, map[string]any{"query": "x", "images": []string{"not-a-data-url"}}); r.GetStatusCode() != 400 {
+		t.Errorf("bad image: %d", r.GetStatusCode())
+	}
+
+	// Failing sidecar: HTTP 200 with clip_error.
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "down", 500) })
+	r = f.post(t, RankPath, map[string]any{"query": "Molly", "images": imgs})
+	rk = rankResponse{}
+	if r.GetStatusCode() != 200 || json.Unmarshal(r.GetBody(), &rk) != nil || rk.ClipUsed || !strings.Contains(rk.ClipError, "HTTP 500") {
+		t.Errorf("rank fallback: %d %s", r.GetStatusCode(), r.GetBody())
+	}
+}

@@ -44,8 +44,19 @@ class State:
     vision = None
     text = None
     tokenizer = None
-    pad_id = 0
+    pad_id = 49407
+    bos_id = 49406
+    eos_id = 49407
     lock = threading.Lock()
+
+
+def token_id(tok, text: str, fallback: int) -> int:
+    """Look up a special token id without Tokenizer.token_to_id (missing in some versions)."""
+    try:
+        value = tok.get_vocab().get(text)
+    except Exception:  # noqa: BLE001
+        value = None
+    return int(value) if value is not None else fallback
 
 
 def load_models():
@@ -61,8 +72,9 @@ def load_models():
         State.vision = ort.InferenceSession(paths["vision"], opts, providers=providers)
         State.text = ort.InferenceSession(paths["text"], opts, providers=providers)
         tok = Tokenizer.from_file(paths["tokenizer"])
-        pad = tok.token_to_id("<|endoftext|>")
-        State.pad_id = pad if pad is not None else 0
+        State.bos_id = token_id(tok, "<|startoftext|>", 49406)
+        State.eos_id = token_id(tok, "<|endoftext|>", 49407)
+        State.pad_id = State.eos_id
         tok.enable_truncation(max_length=CONTEXT_LEN)
         State.tokenizer = tok
         State.ready = True
@@ -91,7 +103,7 @@ def preprocess(b64: str) -> np.ndarray:
     img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
     w, h = img.size
     scale = SIZE / min(w, h)
-    img = img.resize((max(SIZE, round(w * scale)), max(SIZE, round(h * scale))), Image.BICUBIC)
+    img = img.resize((max(SIZE, round(w * scale)), max(SIZE, round(h * scale))), getattr(Image, "Resampling", Image).BICUBIC)
     w, h = img.size
     left, top = (w - SIZE) // 2, (h - SIZE) // 2
     img = img.crop((left, top, left + SIZE, top + SIZE))
@@ -104,12 +116,19 @@ def l2(x: np.ndarray) -> np.ndarray:
 
 
 def embed_text(text: str) -> np.ndarray:
-    ids = State.tokenizer.encode(text).ids[:CONTEXT_LEN]
-    ids = ids + [State.pad_id] * (CONTEXT_LEN - len(ids))
+    ids = list(State.tokenizer.encode(text).ids)
+    # Add BOS/EOS only if the tokenizer's post-processor did not already.
+    if not ids or ids[0] != State.bos_id:
+        ids = [State.bos_id] + ids
+    ids = ids[:CONTEXT_LEN]
+    if State.eos_id not in ids:
+        ids = ids[: CONTEXT_LEN - 1] + [State.eos_id]
+    n = len(ids)
+    ids = ids + [State.pad_id] * (CONTEXT_LEN - n)
     arr = np.array([ids], dtype=np.int64)
     inputs = {i.name: arr for i in State.text.get_inputs()}
     if "attention_mask" in inputs:
-        inputs["attention_mask"] = (np.arange(CONTEXT_LEN)[None, :] < len(State.tokenizer.encode(text).ids)).astype(np.int64)
+        inputs["attention_mask"] = (np.arange(CONTEXT_LEN)[None, :] < n).astype(np.int64)
     return pick_embedding(State.text, State.text.run(None, inputs), "text_embeds")
 
 

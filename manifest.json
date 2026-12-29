@@ -1,6 +1,6 @@
 {
   "plugin_id": "community.silo-missing-media",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -39,6 +39,9 @@
     { "id": "missing-media-page", "method": "GET", "path": "/missing-media", "access": "admin", "navigable": true, "navigation_label": "Missing Media", "navigation_kind": "admin" },
     { "id": "missing-media-episodes", "method": "GET", "path": "/missing-media/api/episodes", "access": "admin" },
     { "id": "missing-media-preview", "method": "POST", "path": "/missing-media/api/preview", "access": "admin" },
+    { "id": "missing-media-probe", "method": "POST", "path": "/missing-media/api/probe", "access": "admin" },
+    { "id": "missing-media-frame", "method": "POST", "path": "/missing-media/api/frame", "access": "admin" },
+    { "id": "missing-media-rank", "method": "POST", "path": "/missing-media/api/rank", "access": "admin" },
     { "id": "missing-media-save", "method": "POST", "path": "/missing-media/api/save", "access": "admin" }
   ],
   "global_config_schema": [

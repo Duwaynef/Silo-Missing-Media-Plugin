@@ -100,7 +100,7 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.3.0" {
+	if version != "0.3.1" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{
@@ -108,6 +108,9 @@ func TestHTTPRoutes(t *testing.T) {
 		"/missing-media/api/episodes": "GET",
 		"/missing-media/api/preview":  "POST",
 		"/missing-media/api/save":     "POST",
+		"/missing-media/api/probe":    "POST",
+		"/missing-media/api/frame":    "POST",
+		"/missing-media/api/rank":     "POST",
 	}
 	routes := m.GetHttpRoutes()
 	if len(routes) != len(want) {

@@ -46,7 +46,7 @@ func TestGenerateDecodesWithEncodingJSON(t *testing.T) {
 	if strings.Join(types, ",") != "scheduled_task.v1,http_routes.v1" {
 		t.Errorf("capabilities: %v", types)
 	}
-	if len(m.GetHttpRoutes()) != 4 {
+	if len(m.GetHttpRoutes()) != 7 {
 		t.Errorf("http_routes: %d", len(m.GetHttpRoutes()))
 	}
 	if m.GetPresentation().GetDisplayName() == "" {

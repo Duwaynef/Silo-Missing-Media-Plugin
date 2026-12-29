@@ -37,6 +37,9 @@ const (
 	EpisodesPath = "/missing-media/api/episodes"
 	PreviewPath  = "/missing-media/api/preview"
 	SavePath     = "/missing-media/api/save"
+	ProbePath    = "/missing-media/api/probe"
+	FramePath    = "/missing-media/api/frame"
+	RankPath     = "/missing-media/api/rank"
 )
 
 const (
@@ -49,6 +52,9 @@ const (
 	clipTimeout      = 4 * time.Second
 	hardDeadline     = 9 * time.Second
 	maxBody          = 64 << 10
+	maxRankBody      = 16 << 20
+	maxRankImages    = 25
+	rankTimeout      = 7 * time.Second
 )
 
 // Handler implements the plugin's HTTP routes.
@@ -141,6 +147,12 @@ func (h *Handler) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) *
 		return h.episodes(ctx, req)
 	case method == http.MethodPost && path == PreviewPath:
 		return h.preview(ctx, req.GetBody())
+	case method == http.MethodPost && path == ProbePath:
+		return h.probe(ctx, req.GetBody())
+	case method == http.MethodPost && path == FramePath:
+		return h.frame(ctx, req.GetBody())
+	case method == http.MethodPost && path == RankPath:
+		return h.rank(ctx, req.GetBody())
 	case method == http.MethodPost && path == SavePath:
 		return h.save(ctx, req.GetBody())
 	}
@@ -376,26 +388,13 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 	}
 
 	n := edge * edge
-	rnd := h.Rand
-	if rnd == nil {
-		rnd = rand.Float64
-	}
-	// One random point inside each of n equal slices of [min%,max%]: random,
-	// but spread across the episode and already sorted.
-	lo := duration * float64(cfg.MinPercent) / 100
-	hi := duration * float64(max(cfg.MaxPercent, cfg.MinPercent)) / 100
-	if duration < 2*thumb.FallbackOffsetSeconds {
-		lo, hi = 0, duration
-	}
-	step := (hi - lo) / float64(n)
+	tss := h.timestamps(cfg, duration, n)
 	start := time.Now()
 	frames := make([]previewFrame, n)
 	raw := make([][]byte, n)
 	for i := range frames {
-		ts := lo + step*(float64(i)+rnd())
-		ts = math.Round(math.Min(ts, math.Max(duration-0.5, 0))*1000) / 1000
-		frames[i].Timestamp = ts
-		frames[i].Label = FormatLabel(ts)
+		frames[i].Timestamp = tss[i]
+		frames[i].Label = FormatLabel(tss[i])
 	}
 
 	budget := h.PreviewBudget
@@ -509,6 +508,171 @@ func (h *Handler) preview(ctx context.Context, body []byte) *pluginv1.HandleHTTP
 		resp.Frames[i] = it.f
 	}
 	return jsonResp(http.StatusOK, resp)
+}
+
+// timestamps returns n random points, one inside each of n equal slices of
+// [min%,max%] of the duration: random, but spread out and already sorted.
+func (h *Handler) timestamps(cfg thumb.Config, duration float64, n int) []float64 {
+	rnd := h.Rand
+	if rnd == nil {
+		rnd = rand.Float64
+	}
+	lo := duration * float64(cfg.MinPercent) / 100
+	hi := duration * float64(max(cfg.MaxPercent, cfg.MinPercent)) / 100
+	if duration < 2*thumb.FallbackOffsetSeconds {
+		lo, hi = 0, duration
+	}
+	step := (hi - lo) / float64(n)
+	out := make([]float64, n)
+	for i := range out {
+		ts := lo + step*(float64(i)+rnd())
+		out[i] = math.Round(math.Min(ts, math.Max(duration-0.5, 0))*1000) / 1000
+	}
+	return out
+}
+
+type probeResponse struct {
+	VideoPath   string    `json:"video_path"`
+	Duration    float64   `json:"duration"`
+	Timestamps  []float64 `json:"timestamps"`
+	ClipQuery   string    `json:"clip_query"`
+	ClipEnabled bool      `json:"clip_enabled"`
+}
+
+func (h *Handler) probe(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
+	var req previewRequest
+	if err := decode(body, &req); err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	edge, err := GridSize(req.Grid)
+	if err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	cfg := h.config()
+	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
+	if err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	gen, bad := h.generator(cfg)
+	if bad != nil {
+		return bad
+	}
+	duration, err := gen.Duration(ctx, video)
+	if err != nil || duration <= 0 {
+		return jsonResp(http.StatusBadGateway, apiError{"could not read the video duration (is ffprobe working?)"})
+	}
+	return jsonResp(http.StatusOK, probeResponse{
+		VideoPath:   filepath.Clean(req.VideoPath),
+		Duration:    duration,
+		Timestamps:  h.timestamps(cfg, duration, edge*edge),
+		ClipQuery:   thumb.EpisodeQuery(video),
+		ClipEnabled: cfg.ClipEndpoint != "",
+	})
+}
+
+type frameRequest struct {
+	VideoPath string   `json:"video_path"`
+	Timestamp *float64 `json:"timestamp"`
+}
+
+type frameResponse struct {
+	Timestamp    float64 `json:"timestamp"`
+	Label        string  `json:"label"`
+	ImageDataURL string  `json:"image_data_url"`
+	Quality      float64 `json:"quality"`
+	Acceptable   bool    `json:"acceptable"`
+}
+
+func (h *Handler) frame(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
+	var req frameRequest
+	if err := decode(body, &req); err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	if req.Timestamp == nil || math.IsNaN(*req.Timestamp) || math.IsInf(*req.Timestamp, 0) || *req.Timestamp < 0 {
+		return jsonResp(http.StatusBadRequest, apiError{"timestamp must be a non-negative number"})
+	}
+	cfg := h.config()
+	video, err := ResolveVideo(req.VideoPath, cfg.MediaPaths)
+	if err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{err.Error()})
+	}
+	gen, bad := h.generator(cfg)
+	if bad != nil {
+		return bad
+	}
+	fctx, cancel := context.WithTimeout(ctx, previewFrameTime)
+	defer cancel()
+	img, err := gen.PreviewFrame(fctx, video, *req.Timestamp)
+	if err != nil {
+		if ctx.Err() != nil {
+			return jsonResp(http.StatusRequestTimeout, apiError{"request cancelled"})
+		}
+		return jsonResp(http.StatusBadGateway, apiError{"frame extraction failed: " + err.Error()})
+	}
+	resp := frameResponse{
+		Timestamp:    *req.Timestamp,
+		Label:        FormatLabel(*req.Timestamp),
+		ImageDataURL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img),
+	}
+	if q, err := thumb.ScoreJPEG(img); err == nil {
+		resp.Quality, resp.Acceptable = q.Score, q.Acceptable
+	}
+	return jsonResp(http.StatusOK, resp)
+}
+
+type rankRequest struct {
+	Query  string   `json:"query"`
+	Images []string `json:"images"`
+}
+
+type rankResponse struct {
+	ClipUsed  bool      `json:"clip_used"`
+	Query     string    `json:"query,omitempty"`
+	Scores    []float64 `json:"scores"`
+	ClipError string    `json:"clip_error,omitempty"`
+}
+
+func (h *Handler) rank(ctx context.Context, body []byte) *pluginv1.HandleHTTPResponse {
+	if len(body) > maxRankBody {
+		return jsonResp(http.StatusBadRequest, apiError{"request too large"})
+	}
+	var req rankRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return jsonResp(http.StatusBadRequest, apiError{"invalid JSON body"})
+	}
+	cfg := h.config()
+	if cfg.ClipEndpoint == "" {
+		return jsonResp(http.StatusOK, rankResponse{Scores: []float64{}})
+	}
+	if len(req.Images) == 0 || len(req.Images) > maxRankImages {
+		return jsonResp(http.StatusBadRequest, apiError{"images must contain 1-25 items"})
+	}
+	jpegs := make([][]byte, len(req.Images))
+	for i, u := range req.Images {
+		b64, ok := strings.CutPrefix(u, "data:image/jpeg;base64,")
+		if !ok {
+			return jsonResp(http.StatusBadRequest, apiError{"images must be JPEG data URLs"})
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(raw) == 0 {
+			return jsonResp(http.StatusBadRequest, apiError{"image is not valid base64"})
+		}
+		jpegs[i] = raw
+	}
+	timeout := rankTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(dl)-2*time.Second)
+	}
+	if timeout < 500*time.Millisecond {
+		return jsonResp(http.StatusOK, rankResponse{Scores: []float64{}, ClipError: "no time left to rank frames with CLIP"})
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	scores, err := thumb.RankFrames(cctx, cfg.ClipEndpoint, req.Query, jpegs)
+	if err != nil {
+		return jsonResp(http.StatusOK, rankResponse{Scores: []float64{}, ClipError: err.Error()})
+	}
+	return jsonResp(http.StatusOK, rankResponse{ClipUsed: true, Query: req.Query, Scores: scores})
 }
 
 // FormatLabel renders seconds as MM:SS (or H:MM:SS past an hour).
