@@ -21,7 +21,7 @@ import (
 //go:embed manifest.json
 var manifestJSON []byte
 
-var version = "0.4.1"
+var version = "0.4.2"
 
 const taskID = "fill-missing-episode-thumbs"
 
@@ -86,7 +86,7 @@ func (s *server) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest)
 	}
 	st, err := filler.Run(ctx)
 	log.Info("run finished", "libraries", st.Libraries, "series", st.Series, "episodes_checked", st.Checked,
-		"already_had_still", st.HadStill, "uploaded", st.Uploaded, "would_upload", st.WouldMake, "failed", st.Failed, "limited", st.Limited)
+		"already_had_still", st.HadStill, "uploaded", st.Uploaded, "would_upload", st.WouldMake, "failed", st.Failed, "unripped_skipped", st.Unripped, "limited", st.Limited)
 	if err != nil {
 		return nil, err
 	}

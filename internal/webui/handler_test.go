@@ -27,16 +27,18 @@ func writeExe(t *testing.T, dir, name, body string) string {
 }
 
 type fixture struct {
-	h       *Handler
-	root    string
-	media   string
-	ffmpeg  string
-	silo    *httptest.Server
-	mu      sync.Mutex
-	uploads map[string]string
-	files   map[string]string // content_id -> path reported by Silo
-	listed  int               // GET /api/v2/catalog calls
-	filesN  int               // GET .../files calls
+	h           *Handler
+	root        string
+	media       string
+	ffmpeg      string
+	silo        *httptest.Server
+	mu          sync.Mutex
+	uploads     map[string]string
+	files       map[string]string // content_id -> path reported by Silo
+	listed      int               // GET /api/v2/catalog calls
+	seriesFiles map[string]string // file_id -> path (series endpoint)
+	filesN      int               // GET .../files calls on an episode id (must stay 0)
+	seriesN     int               // GET .../files calls on a series id
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -47,12 +49,13 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f := &fixture{root: root, media: media, uploads: map[string]string{}, files: map[string]string{}}
-	for id, name := range map[string]string{"e1": "Molly S01E01.mkv", "e2": "Molly S01E02.mkv"} {
+	f.seriesFiles = map[string]string{}
+	for id, name := range map[string]string{"f1": "Molly S01E01.mkv", "f2": "Molly S01E02.mkv", "f9": "Molly S01E41-E42.mkv"} {
 		p := filepath.Join(media, name)
 		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		f.files[id] = p
+		f.seriesFiles[id] = p
 	}
 	bin := filepath.Join(root, "bin")
 	_ = os.MkdirAll(bin, 0o755)
@@ -80,15 +83,33 @@ if [ "$out" = "pipe:1" ]; then printf 'JPEGDATA'; else printf 'FULL-%s' "$ss" > 
 	mux.HandleFunc("GET /api/v2/catalog/series/{id}/seasons/1/episodes", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("id") == "s1" {
 			j(w, map[string]any{"items": []map[string]any{
-				{"content_id": "e1", "season_number": 1, "episode_number": 1, "title": "Canoe Trip", "still_url": "http://x/1", "still_is_episode_still": true},
-				{"content_id": "e2", "season_number": 1, "episode_number": 2, "title": "Rain", "still_url": "http://x/series", "still_is_episode_still": false},
+				{"content_id": "e1", "season_number": 1, "episode_number": 1, "title": "Canoe Trip", "files": []map[string]any{{"file_id": "f1"}}, "still_url": "http://x/1", "still_is_episode_still": true},
+				{"content_id": "e2", "season_number": 1, "episode_number": 2, "title": "Rain", "files": []map[string]any{{"file_id": "f2"}}, "still_url": "http://x/series", "still_is_episode_still": false},
+				{"content_id": "e9", "season_number": 1, "episode_number": 41, "episode_number_end": 42, "title": "Twins", "files": []map[string]any{{"file_id": "f9"}}},
+				{"content_id": "e8", "season_number": 1, "episode_number": 29, "title": "Unripped", "files": []any{}},
 			}})
 			return
 		}
-		j(w, map[string]any{"items": []map[string]any{{"content_id": "e3", "season_number": 1, "episode_number": 1, "title": "Pilot"}}})
+		j(w, map[string]any{"items": []map[string]any{{"content_id": "e3", "season_number": 1, "episode_number": 1, "title": "Pilot", "files": []map[string]any{{"file_id": "f3"}}}}})
 	})
 	mux.HandleFunc("GET /api/v2/admin/items/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		if r.PathValue("id") == "s1" {
+			f.seriesN++
+			f.mu.Unlock()
+			if r.URL.Query().Get("cursor") == "" {
+				j(w, map[string]any{"items": []map[string]any{{"id": "f1", "file_path": f.seriesFiles["f1"]}}, "page": map[string]any{"has_more": true, "next_cursor": "c2"}})
+			} else {
+				j(w, map[string]any{"items": []map[string]any{{"id": "f2", "file_path": f.seriesFiles["f2"]}, {"id": "f9", "file_path": f.seriesFiles["f9"]}}})
+			}
+			return
+		}
+		if r.PathValue("id") == "s2" {
+			f.seriesN++
+			f.mu.Unlock()
+			j(w, map[string]any{"items": []any{}})
+			return
+		}
 		f.filesN++
 		p, ok := f.files[r.PathValue("id")]
 		f.mu.Unlock()
@@ -205,23 +226,31 @@ func TestEpisodesNeedsAPIKey(t *testing.T) {
 func TestEpisodesFiltersAndNoFileLookups(t *testing.T) {
 	f := newFixture(t)
 	all := list(t, f, nil)
-	if !all.Configured || all.Total != 3 || all.Missing != 2 {
+	if !all.Configured || all.Total != 4 || all.Missing != 3 {
 		t.Fatalf("all: %+v", all)
 	}
 	if all.Episodes[0].SeriesTitle != "Molly Show" || all.Episodes[0].ContentID != "e1" || !all.Episodes[0].HasStill ||
 		all.Episodes[1].HasStill || all.Episodes[1].ClipQuery != "Molly Show Rain" || all.Episodes[0].StillURL == "" {
 		t.Errorf("episodes: %+v", all.Episodes)
 	}
-	if m := list(t, f, map[string]any{"missing_only": "true"}); m.Total != 2 || m.Episodes[0].ContentID != "e2" {
+	if m := list(t, f, map[string]any{"missing_only": "true"}); m.Total != 3 || m.Episodes[0].ContentID != "e2" {
 		t.Errorf("missing_only: %+v", m)
 	}
-	for q, want := range map[string]int{"molly": 2, "canoe": 1, "s01e02": 1, "other": 1, "nothing": 0} {
+	for q, want := range map[string]int{"molly": 3, "s01e41-e42": 1, "arthur": 0, "unripped": 0, "canoe": 1, "s01e02": 1, "other": 1, "nothing": 0} {
 		if got := list(t, f, map[string]any{"q": q}); got.Total != want {
 			t.Errorf("q=%q total %d, want %d", q, got.Total, want)
 		}
 	}
-	if f.filesN != 0 {
-		t.Errorf("listing must not call /admin/items/{id}/files, got %d calls", f.filesN)
+	if f.filesN != 0 || f.seriesN != 0 {
+		t.Errorf("listing must not call /admin/items/{id}/files, got %d/%d calls", f.filesN, f.seriesN)
+	}
+	for _, e := range all.Episodes {
+		if e.ContentID == "e8" {
+			t.Errorf("unripped episode listed: %+v", e)
+		}
+		if e.ContentID == "e9" && (e.Label != "S01E41-E42" || e.EpisodeNumberEnd != 42 || e.FileID != "f9" || e.SeriesContentID != "s1") {
+			t.Errorf("double episode: %+v", e)
+		}
 	}
 }
 
@@ -253,7 +282,7 @@ func TestEpisodeCacheRefreshAndLoadingState(t *testing.T) {
 	}
 	close(release)
 	f2.h.ListWait = 5 * 1e9
-	if out = list(t, f2, nil); out.Loading || out.Total != 3 {
+	if out = list(t, f2, nil); out.Loading || out.Total != 4 {
 		t.Errorf("after load: %+v", out)
 	}
 }
@@ -284,8 +313,11 @@ func TestProbeFrameRankRoutes(t *testing.T) {
 	}
 	f.post(t, ProbePath, map[string]any{"content_id": "e1", "grid": 3})
 	f.post(t, FramePath, map[string]any{"content_id": "e1", "timestamp": 1.0})
-	if f.filesN != 1 {
-		t.Errorf("file path must be looked up once and cached, got %d lookups", f.filesN)
+	if f.filesN != 0 || f.seriesN != 2 {
+		t.Errorf("series files fetched once (2 pages) and never per episode: episode=%d series=%d", f.filesN, f.seriesN)
+	}
+	if r := f.post(t, ProbePath, map[string]any{"content_id": "e9", "grid": 3}); r.GetStatusCode() != 200 || f.filesN != 0 || f.seriesN != 2 {
+		t.Errorf("double episode probe: %d %s episode=%d series=%d", r.GetStatusCode(), r.GetBody(), f.filesN, f.seriesN)
 	}
 	if r := f.post(t, ProbePath, map[string]any{"content_id": "e1", "grid": 7}); r.GetStatusCode() != 400 {
 		t.Errorf("bad grid: %d", r.GetStatusCode())
@@ -374,7 +406,7 @@ func TestSaveUploadsToSiloAndWritesNothingToMedia(t *testing.T) {
 		t.Errorf("media folder changed: %d -> %d entries", len(before), len(after))
 	}
 	// The cached list reflects the new still without a re-crawl.
-	if m := list(t, f, map[string]any{"missing_only": "true"}); m.Total != 1 || m.Episodes[0].ContentID != "e3" || f.listed != 1 {
+	if m := list(t, f, map[string]any{"missing_only": "true"}); m.Total != 2 || m.Episodes[0].ContentID != "e9" || f.listed != 1 {
 		t.Errorf("after save: %+v listed=%d", m, f.listed)
 	}
 	for _, body := range []map[string]any{{"content_id": "e2", "timestamp": -1}, {"content_id": "e2"}} {
@@ -402,6 +434,7 @@ func TestSaveSiloForbidden(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
+	list(t, f, nil)
 	r := f.post(t, SavePath, map[string]any{"content_id": "e1", "timestamp": 5})
 	if r.GetStatusCode() != http.StatusBadGateway || !strings.Contains(string(r.GetBody()), "403") {
 		t.Errorf("%d %s", r.GetStatusCode(), r.GetBody())

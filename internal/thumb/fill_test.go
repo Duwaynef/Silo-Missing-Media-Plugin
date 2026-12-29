@@ -18,6 +18,7 @@ import (
 type fillFake struct {
 	mu      sync.Mutex
 	uploads map[string]string
+	epHits  int
 }
 
 func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
@@ -39,13 +40,25 @@ func startFake(t *testing.T, vids map[string]string) (*fillFake, *silo.Client) {
 	})
 	mux.HandleFunc("GET /api/v2/catalog/series/s/seasons/1/episodes", func(w http.ResponseWriter, r *http.Request) {
 		j(w, map[string]any{"items": []map[string]any{
-			{"content_id": "e1", "season_number": 1, "episode_number": 1, "title": "One", "still_url": "u", "still_is_episode_still": true},
-			{"content_id": "e2", "season_number": 1, "episode_number": 2, "title": "Two", "still_url": "u", "still_is_episode_still": false},
-			{"content_id": "e3", "season_number": 1, "episode_number": 3, "title": "Three"},
+			{"content_id": "e1", "season_number": 1, "episode_number": 1, "title": "One", "files": []map[string]any{{"file_id": "f-e1"}}, "still_url": "u", "still_is_episode_still": true},
+			{"content_id": "e2", "season_number": 1, "episode_number": 2, "title": "Two", "files": []map[string]any{{"file_id": "f-e2"}}, "still_url": "u", "still_is_episode_still": false},
+			{"content_id": "e3", "season_number": 1, "episode_number": 3, "title": "Three", "files": []map[string]any{{"file_id": "f-e3"}}},
+			{"content_id": "e4", "season_number": 1, "episode_number": 4, "title": "Unripped", "files": []any{}},
 		}})
 	})
 	mux.HandleFunc("GET /api/v2/admin/items/{id}/files", func(w http.ResponseWriter, r *http.Request) {
-		j(w, map[string]any{"items": []map[string]any{{"file_path": vids[r.PathValue("id")]}}})
+		if r.PathValue("id") != "s" {
+			f.mu.Lock()
+			f.epHits++
+			f.mu.Unlock()
+			http.Error(w, `{"detail":"Item not found"}`, 404)
+			return
+		}
+		var items []map[string]any
+		for id, p := range vids {
+			items = append(items, map[string]any{"id": "f-" + id, "file_path": p})
+		}
+		j(w, map[string]any{"items": items})
 	})
 	mux.HandleFunc("POST /api/v2/admin/items/{id}/images/upload", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseMultipartForm(1 << 20)
@@ -78,6 +91,9 @@ func TestFillerUploadsOnlyMissingAndWritesNothingBesideMedia(t *testing.T) {
 	st, err := (&Filler{Config: DefaultConfig(), Silo: c, Frames: fr, Log: quiet()}).Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if fake.epHits != 0 || st.Unripped != 1 {
+		t.Errorf("episode files endpoint hit %d times, unripped %d", fake.epHits, st.Unripped)
 	}
 	if st.Libraries != 1 || st.Checked != 3 || st.HadStill != 1 || st.Uploaded != 2 || st.Failed != 0 {
 		t.Errorf("%+v", st)

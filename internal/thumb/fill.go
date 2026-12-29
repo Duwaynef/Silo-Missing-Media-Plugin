@@ -19,6 +19,7 @@ type Stats struct {
 	Uploaded  int
 	WouldMake int // dry-run
 	Failed    int
+	Unripped  int  // episodes with no local file, skipped
 	Limited   bool // stopped because max_per_run was reached
 }
 
@@ -61,6 +62,10 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
+		if len(ep.Files) == 0 {
+			st.Unripped++
+			continue
+		}
 		st.Checked++
 		if ep.HasEpisodeStill {
 			st.HadStill++
@@ -71,7 +76,7 @@ func (f *Filler) Run(ctx context.Context) (Stats, error) {
 			break
 		}
 		name := ep.SeriesTitle + " " + ep.Label() + " " + ep.Title
-		path, err := f.Silo.GetItemFilePath(ctx, ep.ContentID)
+		path, err := f.Silo.ResolveFilePath(ctx, ep)
 		if err != nil {
 			if ctx.Err() != nil {
 				return st, ctx.Err()

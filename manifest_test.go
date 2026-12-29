@@ -93,9 +93,9 @@ func TestRunDryRunAndUnknownTask(t *testing.T) {
 		case "/api/v2/catalog/series/s/seasons":
 			_, _ = w.Write([]byte(`{"items":[{"content_id":"sn","season_number":1,"title":"S1","episode_count":1}]}`))
 		case "/api/v2/catalog/series/s/seasons/1/episodes":
-			_, _ = w.Write([]byte(`{"items":[{"content_id":"e1","season_number":1,"episode_number":1,"title":"One"}]}`))
-		case "/api/v2/admin/items/e1/files":
-			_, _ = w.Write([]byte(`{"items":[{"file_path":"/tv/Show/one.mkv"}]}`))
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"e1","season_number":1,"episode_number":1,"title":"One","files":[{"file_id":"f1"}]}]}`))
+		case "/api/v2/admin/items/s/files":
+			_, _ = w.Write([]byte(`{"items":[{"id":"f1","file_path":"/tv/Show/one.mkv"}]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -135,7 +135,7 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.4.1" {
+	if version != "0.4.2" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{

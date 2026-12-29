@@ -95,7 +95,7 @@ async function api(path, opts) {
   return data;
 }
 const post = (path, body, signal) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...body, csrf_token: csrf}), signal});
-const epCode = ep => "S" + String(ep.season_number).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0");
+const epCode = ep => ep.label || ("S" + String(ep.season_number).padStart(2, "0") + "E" + String(ep.episode_number).padStart(2, "0"));
 function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || ""; s.className = cls || ""; }
 
 async function loadList(force) {
@@ -131,10 +131,11 @@ async function loadList(force) {
 function renderSkipped(d) {
   const el = $("skipped"); el.replaceChildren();
   const errs = d.skipped_errors || [];
-  el.hidden = !(d.warnings && errs.length);
+  el.hidden = !d.warnings;
   if (el.hidden) return;
   const sm = document.createElement("summary"); sm.textContent = "Why? (" + errs.length + " of " + d.warnings + " shown)"; el.append(sm);
   const ul = document.createElement("ul");
+  if (!errs.length) errs.push("no details; check docker logs Silo");
   for (const e of errs) { const li = document.createElement("li"); li.textContent = e; ul.append(li); }
   el.append(ul);
 }

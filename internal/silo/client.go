@@ -75,6 +75,19 @@ type Client struct {
 
 	mu      sync.Mutex
 	profile string
+	files   map[string]*seriesFiles
+}
+
+// seriesFiles is the cached file list of one series.
+type seriesFiles struct {
+	byID map[string]string // file_id -> file_path
+	list []seriesFile
+}
+
+type seriesFile struct {
+	path          string
+	season, first int
+	last          int
 }
 
 // New returns a client for origin using key.
@@ -143,10 +156,24 @@ type Episode struct {
 	StillURL        string `json:"still_url"`
 	HasEpisodeStill bool   `json:"has_still"`
 	LibraryID       string `json:"library_id,omitempty"`
+	// EpisodeNumberEnd is the last episode of a multi-episode file (S01E05-E06).
+	EpisodeNumberEnd int
+	// Files are the local files Silo has for the episode; empty means unripped.
+	Files []EpisodeFile
+	// FileID is Files[0].FileID.
+	FileID string
 }
 
-// Label renders "S01E02".
+// EpisodeFile is one file entry on an episode.
+type EpisodeFile struct {
+	FileID string
+}
+
+// Label renders "S01E02", or "S01E05-E06" for a multi-episode file.
 func (e Episode) Label() string {
+	if e.EpisodeNumberEnd > e.EpisodeNumber {
+		return fmt.Sprintf("S%02dE%02d-E%02d", e.SeasonNumber, e.EpisodeNumber, e.EpisodeNumberEnd)
+	}
 	return fmt.Sprintf("S%02dE%02d", e.SeasonNumber, e.EpisodeNumber)
 }
 
@@ -408,12 +435,17 @@ func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, er
 func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum int) ([]Episode, error) {
 	var out struct {
 		Items []struct {
-			ContentID     string    `json:"content_id"`
-			SeasonNumber  flexInt   `json:"season_number"`
-			EpisodeNumber flexInt   `json:"episode_number"`
-			Title         string    `json:"title"`
-			StillURL      string    `json:"still_url"`
-			IsEpStill     *flexBool `json:"still_is_episode_still"`
+			ContentID     string  `json:"content_id"`
+			SeasonNumber  flexInt `json:"season_number"`
+			EpisodeNumber flexInt `json:"episode_number"`
+			EpisodeEnd    flexInt `json:"episode_number_end"`
+			Files         []struct {
+				FileID string `json:"file_id"`
+				ID     string `json:"id"`
+			} `json:"files"`
+			Title     string    `json:"title"`
+			StillURL  string    `json:"still_url"`
+			IsEpStill *flexBool `json:"still_is_episode_still"`
 		} `json:"items"`
 	}
 	path := "/api/v2/catalog/series/" + url.PathEscape(seriesID) + "/seasons/" + strconv.Itoa(seasonNum) + "/episodes"
@@ -422,7 +454,19 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum in
 	}
 	eps := make([]Episode, 0, len(out.Items))
 	for _, it := range out.Items {
-		eps = append(eps, Episode{
+		var files []EpisodeFile
+		for _, f := range it.Files {
+			id := f.FileID
+			if id == "" {
+				id = f.ID
+			}
+			files = append(files, EpisodeFile{FileID: id})
+		}
+		fid := ""
+		if len(files) > 0 {
+			fid = files[0].FileID
+		}
+		eps = append(eps, Episode{EpisodeNumberEnd: int(it.EpisodeEnd), Files: files, FileID: fid,
 			ContentID: it.ContentID, SeriesID: seriesID, SeasonNumber: int(it.SeasonNumber), EpisodeNumber: int(it.EpisodeNumber),
 			Title: it.Title, StillURL: it.StillURL,
 			HasEpisodeStill: it.StillURL != "" && (it.IsEpStill == nil || bool(*it.IsEpStill)),
@@ -460,6 +504,9 @@ func (c *Client) ListAllEpisodes(ctx context.Context, filter []string, progress 
 			jobs = append(jobs, job{l, s})
 		}
 	}
+	c.mu.Lock()
+	c.files = nil
+	c.mu.Unlock()
 	res := Crawl{Libraries: len(libs), Series: len(jobs)}
 	results := make([][]Episode, len(jobs))
 	var errs []error
@@ -592,4 +639,92 @@ func (c *Client) UploadStill(ctx context.Context, contentID string, jpeg []byte)
 		return Applied{}, fmt.Errorf("unexpected upload response: %w", err)
 	}
 	return a, nil
+}
+
+// loadSeriesFiles returns (and caches) every file Silo has for a series
+// (GET /api/v2/admin/items/{series_id}/files, paged by cursor).
+func (c *Client) loadSeriesFiles(ctx context.Context, seriesID string) (*seriesFiles, error) {
+	c.mu.Lock()
+	sf := c.files[seriesID]
+	c.mu.Unlock()
+	if sf != nil {
+		return sf, nil
+	}
+	sf = &seriesFiles{byID: map[string]string{}}
+	cursor := ""
+	for range maxPages {
+		q := url.Values{"limit": {"500"}}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		var out struct {
+			Items []struct {
+				ID            string  `json:"id"`
+				FileID        string  `json:"file_id"`
+				FilePath      string  `json:"file_path"`
+				SeasonNumber  flexInt `json:"season_number"`
+				EpisodeNumber flexInt `json:"episode_number"`
+				EpisodeEnd    flexInt `json:"episode_number_end"`
+			} `json:"items"`
+			Page *pageInfo `json:"page"`
+		}
+		if err := c.getJSON(ctx, "/api/v2/admin/items/"+url.PathEscape(seriesID)+"/files", q, true, &out); err != nil {
+			return nil, err
+		}
+		for _, it := range out.Items {
+			p := strings.TrimSpace(it.FilePath)
+			if p == "" {
+				continue
+			}
+			for _, id := range []string{it.ID, it.FileID} {
+				if id != "" {
+					sf.byID[id] = p
+				}
+			}
+			if it.EpisodeNumber > 0 {
+				sf.list = append(sf.list, seriesFile{path: p, season: int(it.SeasonNumber), first: int(it.EpisodeNumber), last: int(it.EpisodeEnd)})
+			}
+		}
+		if out.Page == nil || !out.Page.HasMore || out.Page.NextCursor == "" || out.Page.NextCursor == cursor {
+			break
+		}
+		cursor = out.Page.NextCursor
+	}
+	c.mu.Lock()
+	if c.files == nil {
+		c.files = map[string]*seriesFiles{}
+	}
+	c.files[seriesID] = sf
+	c.mu.Unlock()
+	return sf, nil
+}
+
+// ResolveFilePath finds the local file of an episode through its parent
+// series: by file_id first, then by season and episode number (or range).
+// Only when the series list has no match does it ask for the episode's own
+// files.
+func (c *Client) ResolveFilePath(ctx context.Context, ep Episode) (string, error) {
+	if ep.SeriesID != "" {
+		sf, err := c.loadSeriesFiles(ctx, ep.SeriesID)
+		if err != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err == nil {
+			for _, f := range ep.Files {
+				if p := sf.byID[f.FileID]; p != "" && f.FileID != "" {
+					return p, nil
+				}
+			}
+			for _, f := range sf.list {
+				last := f.last
+				if last < f.first {
+					last = f.first
+				}
+				if f.season == ep.SeasonNumber && ep.EpisodeNumber >= f.first && ep.EpisodeNumber <= last {
+					return f.path, nil
+				}
+			}
+		}
+	}
+	return c.GetItemFilePath(ctx, ep.ContentID)
 }

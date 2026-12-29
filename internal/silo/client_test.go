@@ -73,7 +73,7 @@ func newFake(t *testing.T) (*fake, *Client) {
 	mux.HandleFunc("GET /api/v2/catalog/series/{id}/seasons/{num}/episodes", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		writeJSON(w, map[string]any{"items": []map[string]any{
-			{"content_id": id + "-e1", "season_number": 1, "episode_number": 1, "title": "Pilot", "still_url": "http://x/a.jpg", "still_is_episode_still": true},
+			{"content_id": id + "-e1", "season_number": 1, "episode_number": 1, "title": "Pilot", "files": []map[string]any{{"file_id": "f1"}}, "still_url": "http://x/a.jpg", "still_is_episode_still": true},
 			{"content_id": id + "-e2", "season_number": 1, "episode_number": 2, "title": "Fallback", "still_url": "http://x/series.jpg", "still_is_episode_still": false},
 			{"content_id": id + "-e3", "season_number": 1, "episode_number": 3, "title": "None"},
 			{"content_id": id + "-e4", "season_number": 1, "episode_number": 4, "title": "Unknown", "still_url": "http://x/u.jpg"},
@@ -258,5 +258,46 @@ func TestRetryOn503AndLooseTypes(t *testing.T) {
 	}
 	if len(eps) != 1 || eps[0].SeasonNumber != 3 || eps[0].EpisodeNumber != 0 || eps[0].HasEpisodeStill {
 		t.Errorf("%+v", eps)
+	}
+}
+
+func TestMultiEpisodeResolvedViaSeriesFiles(t *testing.T) {
+	epHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case strings.HasSuffix(p, "/profiles"):
+			w.Write([]byte(`{"items":[{"id":"p","is_primary":true}]}`))
+		case strings.HasSuffix(p, "/seasons/1/episodes"):
+			w.Write([]byte(`{"items":[
+			 {"content_id":"episode-tvdb-1-41","season_number":1,"episode_number":41,"episode_number_end":42,"title":"Double","files":[{"file_id":"f41"}]},
+			 {"content_id":"episode-tvdb-1-29","season_number":1,"episode_number":29,"title":"Unripped","files":[]}]}`))
+		case p == "/api/v2/admin/items/ser/files":
+			if r.URL.Query().Get("cursor") == "" {
+				w.Write([]byte(`{"items":[{"id":"f1","file_path":"/tv/a.mkv"}],"page":{"has_more":true,"next_cursor":"c2"}}`))
+			} else {
+				w.Write([]byte(`{"items":[{"id":"f41","file_path":"/tv/double.mkv"}],"page":{"has_more":false}}`))
+			}
+		default:
+			epHits++
+			http.Error(w, `{"detail":"Item not found"}`, 404)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "k")
+	eps, err := c.ListEpisodes(context.Background(), "ser", 1)
+	if err != nil || len(eps) != 2 {
+		t.Fatal(eps, err)
+	}
+	if eps[0].Label() != "S01E41-E42" || eps[0].FileID != "f41" || len(eps[1].Files) != 0 || eps[1].Label() != "S01E29" {
+		t.Errorf("%+v", eps)
+	}
+	path, err := c.ResolveFilePath(context.Background(), eps[0])
+	if err != nil || path != "/tv/double.mkv" || epHits != 0 {
+		t.Fatalf("path=%q err=%v episodeEndpointHits=%d", path, err, epHits)
+	}
+	// Fallback: no matching file_id, matched by season+episode range.
+	if _, err := c.ResolveFilePath(context.Background(), Episode{ContentID: "x", SeriesID: "ser", SeasonNumber: 1, EpisodeNumber: 9, Files: []EpisodeFile{{FileID: "zz"}}}); err == nil || epHits != 1 {
+		t.Errorf("unmatched episode should fall back to its own endpoint: err=%v hits=%d", err, epHits)
 	}
 }

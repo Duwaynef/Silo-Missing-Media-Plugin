@@ -327,14 +327,18 @@ func queryValue(req *pluginv1.HandleHTTPRequest, key string) string {
 }
 
 type apiEpisode struct {
-	ContentID     string `json:"content_id"`
-	SeriesTitle   string `json:"series_title"`
-	SeasonNumber  int    `json:"season_number"`
-	EpisodeNumber int    `json:"episode_number"`
-	Title         string `json:"title"`
-	HasStill      bool   `json:"has_still"`
-	StillURL      string `json:"still_url"`
-	ClipQuery     string `json:"clip_query"`
+	ContentID        string `json:"content_id"`
+	SeriesTitle      string `json:"series_title"`
+	SeasonNumber     int    `json:"season_number"`
+	EpisodeNumber    int    `json:"episode_number"`
+	EpisodeNumberEnd int    `json:"episode_number_end,omitempty"`
+	SeriesContentID  string `json:"series_content_id"`
+	FileID           string `json:"file_id"`
+	Label            string `json:"label"`
+	Title            string `json:"title"`
+	HasStill         bool   `json:"has_still"`
+	StillURL         string `json:"still_url"`
+	ClipQuery        string `json:"clip_query"`
 }
 
 type episodesResponse struct {
@@ -386,8 +390,11 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 	out := make([]apiEpisode, 0, len(l.eps))
 	missing := 0
 	for _, ep := range l.eps {
+		if len(ep.Files) == 0 {
+			continue // not ripped yet: nothing to take a frame from
+		}
 		if q != "" {
-			code := strings.ToLower(fmt.Sprintf("s%02de%02d", ep.SeasonNumber, ep.EpisodeNumber))
+			code := strings.ToLower(ep.Label())
 			if !strings.Contains(strings.ToLower(ep.SeriesTitle), q) && !strings.Contains(strings.ToLower(ep.Title), q) && !strings.Contains(code, q) &&
 				!strings.Contains(strings.ToLower(ep.SeriesTitle+" "+code), q) {
 				continue
@@ -399,7 +406,7 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 			continue
 		}
 		out = append(out, apiEpisode{ContentID: ep.ContentID, SeriesTitle: ep.SeriesTitle, SeasonNumber: ep.SeasonNumber,
-			EpisodeNumber: ep.EpisodeNumber, Title: ep.Title, HasStill: ep.HasEpisodeStill, StillURL: ep.StillURL,
+			EpisodeNumber: ep.EpisodeNumber, EpisodeNumberEnd: ep.EpisodeNumberEnd, SeriesContentID: ep.SeriesID, FileID: ep.FileID, Label: ep.Label(), Title: ep.Title, HasStill: ep.HasEpisodeStill, StillURL: ep.StillURL,
 			ClipQuery: thumb.ClipQuery(ep.SeriesTitle, ep.Title)})
 	}
 	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs})
@@ -424,7 +431,12 @@ func (h *Handler) videoPath(ctx context.Context, cfg thumb.Config, contentID str
 	h.pathMu.Unlock()
 	if p == "" {
 		var err error
-		if p, err = h.siloClient(cfg).GetItemFilePath(ctx, contentID); err != nil {
+		if ep, ok := h.episodeMeta(contentID); ok {
+			p, err = h.siloClient(cfg).ResolveFilePath(ctx, ep)
+		} else {
+			p, err = h.siloClient(cfg).GetItemFilePath(ctx, contentID)
+		}
+		if err != nil {
 			status := http.StatusBadGateway
 			var ae *silo.APIError
 			if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
