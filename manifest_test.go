@@ -100,7 +100,7 @@ func TestHTTPRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != "0.2.0" {
+	if version != "0.2.1" {
 		t.Errorf("version = %q", version)
 	}
 	want := map[string]string{
