@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: scripts/generate-index.sh <tag>   (e.g. v0.1.0)
-# Reads dist/plugin-linux-amd64 manifest and dist/checksums.txt, writes index.json.
+# Validates dist/plugin-linux-amd64 manifest; reads $ROOT/manifest.json and dist/checksums.txt, writes index.json.
 set -euo pipefail
 
 TAG="${1:?usage: $0 <tag>}"
@@ -19,7 +19,8 @@ sum() {
 
 AMD="$(sum plugin-linux-amd64)"
 ARM="$(sum plugin-linux-arm64)"
-MANIFEST="$("$DIST/plugin-linux-amd64" manifest)"
+"$DIST/plugin-linux-amd64" manifest >/dev/null
+MANIFEST="$(jq --arg tag "$TAG" '.version = ($tag | sub("^v"; "")) | del(.checksum)' "$ROOT/manifest.json")"
 
 TMP="$(mktemp "$OUT.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
@@ -28,7 +29,7 @@ jq -n \
   --argjson manifest "$MANIFEST" \
   --arg repo "$REPO_URL" --arg base "$BASE" --arg amd "$AMD" --arg arm "$ARM" '
   {plugins: [{
-    manifest: ($manifest | del(.checksum)),
+    manifest: $manifest,
     repo_url: $repo,
     checksums_url: "\($base)/checksums.txt",
     binaries: {
@@ -37,7 +38,7 @@ jq -n \
     }
   }]}' > "$TMP"
 
-jq -e '.plugins[0].manifest.presentation and (.plugins[0].manifest | has("checksum") | not)' "$TMP" >/dev/null
+jq -e '.plugins[0].manifest.plugin_id and .plugins[0].manifest.presentation and (.plugins[0].manifest | has("checksum") | not)' "$TMP" >/dev/null
 mv "$TMP" "$OUT"
 trap - EXIT
 echo "wrote $OUT"
