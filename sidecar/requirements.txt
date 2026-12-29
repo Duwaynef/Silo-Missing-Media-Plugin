@@ -2,6 +2,7 @@ fastapi
 uvicorn[standard]
 onnxruntime
 huggingface_hub
-tokenizers
+# tokenizers 1.0 dropped Tokenizer.encode/token_to_id/enable_truncation; stay on 0.x.
+tokenizers>=0.21,<1.0
 pillow
 numpy

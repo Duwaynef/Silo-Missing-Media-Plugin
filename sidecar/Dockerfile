@@ -8,7 +8,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY app.py .
-RUN python -c "import app; assert hasattr(app, 'app')"
+COPY smoke_test.py .
+RUN python -c "import app; assert hasattr(app, 'app')" && python smoke_test.py && rm smoke_test.py
 
 VOLUME /models
 EXPOSE 8099
