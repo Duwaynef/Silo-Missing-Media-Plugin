@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "community.silo-missing-media",
-        "version": "0.6.3",
+        "version": "0.7.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -69,7 +69,7 @@
             "key": "thumbnails",
             "title": "Episode thumbnails",
             "description": "How stills are generated. Frames are uploaded to Silo; nothing is written to the media folders.",
-            "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18},\"prefer_animation\":{\"type\":\"boolean\",\"default\":true}}}",
+            "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18},\"prefer_animation\":{\"type\":\"boolean\",\"default\":true},\"recheck_auto\":{\"type\":\"boolean\",\"default\":false},\"overwrite_manual\":{\"type\":\"boolean\",\"default\":false}}}",
             "admin_form": {
               "fields": [
                 {
@@ -131,6 +131,20 @@
                   "description": "With the CLIP sidecar on, animated series (genre Animation, Anime or Cartoon) get a cartoon frame instead of a live-action intro or credits frame.",
                   "control": 5,
                   "default_value": true
+                },
+                {
+                  "key": "recheck_auto",
+                  "label": "Re-evaluate auto-updated episodes",
+                  "description": "Re-evaluate previously auto-updated episodes and only replace the still if a better frame is found.",
+                  "control": 5,
+                  "default_value": false
+                },
+                {
+                  "key": "overwrite_manual",
+                  "label": "Also re-evaluate manual picks",
+                  "description": "When Re-evaluate is on, also include manually picked thumbnails (off by default).",
+                  "control": 5,
+                  "default_value": false
                 },
                 {
                   "key": "dry_run",
@@ -238,15 +252,15 @@
         }
       },
       "repo_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
-      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.6.3/checksums.txt",
+      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.7.0/checksums.txt",
       "binaries": {
         "linux/amd64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.6.3/plugin-linux-amd64",
-          "checksum": "21eba05be6ae6d1e454bc9384dc460263d338d9c7f0090c7b89366faf0814fc1"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.7.0/plugin-linux-amd64",
+          "checksum": "3206b85864f61c43d026c3090b28cd3cf1b88a9d79415de284480e4b97fe5532"
         },
         "linux/arm64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.6.3/plugin-linux-arm64",
-          "checksum": "a8de95d775d2a31bf97cca9f920f0d201a302dea11824daf3ea726666bf44b88"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.7.0/plugin-linux-arm64",
+          "checksum": "3f2617293cc1f236efd7ca987e92d9f86d42a2017b724d04d7de0f709be5ce15"
         }
       }
     }
