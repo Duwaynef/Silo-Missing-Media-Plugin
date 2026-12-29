@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "community.silo-missing-media",
-        "version": "0.2.2",
+        "version": "0.3.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -38,7 +38,7 @@
             "key": "thumbnails",
             "title": "Episode thumbnails",
             "description": "Which folders to scan and how thumbnails are generated. Silo reads the generated \u003cepisode\u003e-thumb.jpg files when Local metadata / artwork is enabled. The folders must be writable by Silo.",
-            "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"media_paths\":{\"type\":\"string\"},\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"thumb_suffix\":{\"type\":\"string\",\"default\":\"-thumb.jpg\"},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"overwrite_existing\":{\"type\":\"boolean\",\"default\":false}}}",
+            "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"media_paths\":{\"type\":\"string\"},\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"thumb_suffix\":{\"type\":\"string\",\"default\":\"-thumb.jpg\"},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"overwrite_existing\":{\"type\":\"boolean\",\"default\":false},\"quality_filter\":{\"type\":\"boolean\",\"default\":true},\"clip_endpoint\":{\"type\":\"string\"},\"clip_candidates\":{\"type\":\"integer\",\"minimum\":9,\"maximum\":48,\"default\":18}}}",
             "admin_form": {
               "fields": [
                 {
@@ -100,6 +100,26 @@
                   "description": "Regenerate even when a local sidecar image already exists.",
                   "control": 5,
                   "default_value": false
+                },
+                {
+                  "key": "quality_filter",
+                  "label": "Skip dark, flat or blurry frames",
+                  "description": "Scores sample frames and avoids black, near-white, solid-color and blurry/transition frames. The scheduled task then tests several candidates per episode.",
+                  "control": 5,
+                  "default_value": true
+                },
+                {
+                  "key": "clip_endpoint",
+                  "label": "CLIP sidecar URL (optional)",
+                  "description": "URL of the silo-missing-media-clip sidecar, for example http://192.168.1.100:8099/rank. When set, candidate frames are ranked by how well they match the episode title.",
+                  "control": 1
+                },
+                {
+                  "key": "clip_candidates",
+                  "label": "CLIP candidate frames",
+                  "description": "Frames extracted and ranked per episode in the scheduled task when CLIP is enabled (9-48).",
+                  "control": 4,
+                  "default_value": 18
                 }
               ]
             }
@@ -188,15 +208,15 @@
         }
       },
       "repo_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
-      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.2.2/checksums.txt",
+      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.0/checksums.txt",
       "binaries": {
         "linux/amd64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.2.2/plugin-linux-amd64",
-          "checksum": "6f992d74890a639124959b25f061d464170d4ec7ffa3cc12adcc23653d160a68"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.0/plugin-linux-amd64",
+          "checksum": "b797400106a38c699061d251765c2559d3e87c2b80fe969ceb8a8ea91a1124f1"
         },
         "linux/arm64": {
-          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.2.2/plugin-linux-arm64",
-          "checksum": "03e429eae9bcb409d0d30153fc313973f5a19a3135da4cdb2e43e21d92f72685"
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.3.0/plugin-linux-arm64",
+          "checksum": "d1a97ad5f1babb1b0b8bc59488dc806d83bfc451349a3f2de9d2de87a90b1e9c"
         }
       }
     }
