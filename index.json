@@ -1,0 +1,171 @@
+{
+  "plugins": [
+    {
+      "manifest": {
+        "pluginId": "community.silo-missing-media",
+        "version": "0.1.0",
+        "siloApiVersion": "v1",
+        "supportedPlatforms": [
+          {
+            "os": "linux",
+            "arch": "amd64"
+          },
+          {
+            "os": "linux",
+            "arch": "arm64"
+          }
+        ],
+        "capabilities": [
+          {
+            "type": "scheduled_task.v1",
+            "id": "fill-missing-episode-thumbs",
+            "displayName": "Fill missing episode thumbnails",
+            "description": "Scans the configured TV folders and, for every episode without a local thumbnail, extracts a random mid-episode frame with ffmpeg and saves it beside the video as <episode>-thumb.jpg.",
+            "scheduledTask": {
+              "defaultTrigger": {
+                "type": "daily",
+                "timeOfDay": "04:00"
+              }
+            }
+          }
+        ],
+        "globalConfigSchema": [
+          {
+            "key": "thumbnails",
+            "title": "Episode thumbnails",
+            "description": "Which folders to scan and how thumbnails are generated. Silo reads the generated <episode>-thumb.jpg files when Local metadata / artwork is enabled. The folders must be writable by Silo.",
+            "jsonSchema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"media_paths\":{\"type\":\"string\"},\"min_percent\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":95,\"default\":20},\"max_percent\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":99,\"default\":75},\"thumb_suffix\":{\"type\":\"string\",\"default\":\"-thumb.jpg\"},\"ffmpeg_path\":{\"type\":\"string\"},\"ffprobe_path\":{\"type\":\"string\"},\"max_per_run\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"dry_run\":{\"type\":\"boolean\",\"default\":false},\"overwrite_existing\":{\"type\":\"boolean\",\"default\":false}}}",
+            "adminForm": {
+              "fields": [
+                {
+                  "key": "media_paths",
+                  "label": "Media paths",
+                  "description": "Root directories to scan, separated by commas or new lines (for example /mnt/user/data/tv).",
+                  "control": "ADMIN_FORM_CONTROL_TEXTAREA"
+                },
+                {
+                  "key": "min_percent",
+                  "label": "Earliest frame (% of runtime)",
+                  "description": "The random frame is picked no earlier than this point (1-95).",
+                  "control": "ADMIN_FORM_CONTROL_NUMBER",
+                  "defaultValue": 20
+                },
+                {
+                  "key": "max_percent",
+                  "label": "Latest frame (% of runtime)",
+                  "description": "The random frame is picked no later than this point (5-99).",
+                  "control": "ADMIN_FORM_CONTROL_NUMBER",
+                  "defaultValue": 75
+                },
+                {
+                  "key": "thumb_suffix",
+                  "label": "Thumbnail suffix",
+                  "description": "Appended to the episode file name without extension.",
+                  "control": "ADMIN_FORM_CONTROL_TEXT",
+                  "defaultValue": "-thumb.jpg"
+                },
+                {
+                  "key": "ffmpeg_path",
+                  "label": "ffmpeg path (optional)",
+                  "description": "Override. Leave empty to use Silo's bundled ffmpeg or the one on PATH.",
+                  "control": "ADMIN_FORM_CONTROL_TEXT"
+                },
+                {
+                  "key": "ffprobe_path",
+                  "label": "ffprobe path (optional)",
+                  "description": "Override. Leave empty to use Silo's bundled ffprobe or the one on PATH.",
+                  "control": "ADMIN_FORM_CONTROL_TEXT"
+                },
+                {
+                  "key": "max_per_run",
+                  "label": "Maximum thumbnails per run",
+                  "description": "0 means unlimited.",
+                  "control": "ADMIN_FORM_CONTROL_NUMBER",
+                  "defaultValue": 0
+                },
+                {
+                  "key": "dry_run",
+                  "label": "Dry run",
+                  "description": "Only log which thumbnails would be created; write nothing.",
+                  "control": "ADMIN_FORM_CONTROL_SWITCH",
+                  "defaultValue": false
+                },
+                {
+                  "key": "overwrite_existing",
+                  "label": "Overwrite existing thumbnails",
+                  "description": "Regenerate even when a local sidecar image already exists.",
+                  "control": "ADMIN_FORM_CONTROL_SWITCH",
+                  "defaultValue": false
+                }
+              ]
+            }
+          },
+          {
+            "key": "logging",
+            "title": "Plugin logging",
+            "description": "Choose the plugin log level.",
+            "jsonSchema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"level\":{\"type\":\"string\",\"enum\":[\"debug\",\"info\",\"warn\",\"error\"],\"default\":\"info\"}}}",
+            "adminForm": {
+              "fields": [
+                {
+                  "key": "level",
+                  "label": "Log level",
+                  "description": "Changing this setting restarts the plugin process.",
+                  "control": "ADMIN_FORM_CONTROL_SELECT",
+                  "defaultValue": "info",
+                  "options": [
+                    {
+                      "value": "debug",
+                      "label": "DEBUG",
+                      "description": "Per-file decisions."
+                    },
+                    {
+                      "value": "info",
+                      "label": "INFO",
+                      "description": "Normal operation."
+                    },
+                    {
+                      "value": "warn",
+                      "label": "WARN",
+                      "description": "Problems only."
+                    },
+                    {
+                      "value": "error",
+                      "label": "ERROR",
+                      "description": "Failures only."
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "presentation": {
+          "displayName": "Silo Missing Media",
+          "summary": "Fills missing TV episode thumbnails by extracting a random mid-episode frame with ffmpeg.",
+          "descriptionMarkdown": "Scans your configured TV folders and, for every episode without a local thumbnail, extracts a random frame from the middle of the episode with ffmpeg and saves it beside the video as `<episode>-thumb.jpg`.\n\nSilo reads these files natively when Local metadata / artwork is enabled.",
+          "setupMarkdown": "1. Open the plugin settings and set **Media paths** to the folders as seen by Silo (for example `/mnt/user/data/tv`).\n2. Make sure those folders are writable by Silo.\n3. Enable Local metadata / artwork on the TV library.\n4. Try **Dry run** first, then run the scheduled task **Fill missing episode thumbnails**.",
+          "homepageUrl": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
+          "sourceUrl": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
+          "supportUrl": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/issues",
+          "changelogUrl": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases",
+          "publisherName": "Duwaynef",
+          "publisherUrl": "https://github.com/Duwaynef",
+          "licenseSpdx": "AGPL-3.0-only"
+        }
+      },
+      "repo_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin",
+      "checksums_url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.1.0/checksums.txt",
+      "binaries": {
+        "linux/amd64": {
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.1.0/plugin-linux-amd64",
+          "checksum": "6c622619645c7df51112a854d757cc6c93931f1dbbfa75c0d8346efcd8762fb6"
+        },
+        "linux/arm64": {
+          "url": "https://github.com/Duwaynef/Silo-Missing-Media-Plugin/releases/download/v0.1.0/plugin-linux-arm64",
+          "checksum": "7d4ac88acec07c92c9a576585f9c2470972a2ccf6b12fc231b9feeeb4f1a5174"
+        }
+      }
+    }
+  ]
+}
