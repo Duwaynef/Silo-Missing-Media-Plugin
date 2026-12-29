@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -27,8 +28,44 @@ const (
 	pageLimit    = 200
 	maxPages     = 1000
 	maxBodyBytes = 32 << 20
-	crawlWorkers = 6
+	crawlWorkers = 3
+	maxRetries   = 2
 )
+
+// flexInt decodes a JSON number that Silo may send as an int, a float, a
+// numeric string or null (null and unparsable values become 0).
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	t := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if t == "" || t == "null" {
+		*f = 0
+		return nil
+	}
+	if n, err := strconv.ParseInt(t, 10, 64); err == nil {
+		*f = flexInt(n)
+		return nil
+	}
+	if x, err := strconv.ParseFloat(t, 64); err == nil {
+		*f = flexInt(x)
+		return nil
+	}
+	*f = 0
+	return nil
+}
+
+// flexBool decodes a bool that may be null, a string or a number.
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(b []byte) error {
+	switch strings.ToLower(strings.Trim(strings.TrimSpace(string(b)), `"`)) {
+	case "true", "1":
+		*f = true
+	default:
+		*f = false
+	}
+	return nil
+}
 
 // Client talks to Silo's /api/v2 API with an API key (Authorization: Bearer).
 type Client struct {
@@ -139,14 +176,47 @@ func (c *Client) base() (string, error) {
 	return o, nil
 }
 
-// do sends one request and returns the response body of a 2xx answer.
+// do sends a request and returns the body of a 2xx answer. Body-less (GET)
+// requests are retried up to maxRetries times on 429/502/503/504, honoring
+// Retry-After or backing off 250ms then 750ms.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, contentType string, profile bool) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, retryAfter, err := c.doOnce(ctx, method, path, query, body, contentType, profile)
+		var ae *APIError
+		if err == nil || body != nil || attempt >= maxRetries || !errors.As(err, &ae) || !retryable(ae.Status) {
+			return data, err
+		}
+		wait := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}[attempt]
+		if retryAfter > 0 && retryAfter <= 5*time.Second {
+			wait = retryAfter
+		}
+		slog.Warn("silo request will be retried", "path", path, "status", ae.Status, "attempt", attempt+1, "wait", wait)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func retryable(status int) bool {
+	return status == 429 || status == 502 || status == 503 || status == 504
+}
+
+func parseRetryAfter(v string) time.Duration {
+	if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return 0
+}
+
+func (c *Client) doOnce(ctx context.Context, method, path string, query url.Values, body io.Reader, contentType string, profile bool) ([]byte, time.Duration, error) {
 	if strings.TrimSpace(c.APIKey) == "" {
-		return nil, errors.New("no Silo API key configured")
+		return nil, 0, errors.New("no Silo API key configured")
 	}
 	base, err := c.base()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	full := base + path
 	if len(query) > 0 {
@@ -154,7 +224,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, full, body)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.APIKey))
 	req.Header.Set("Accept", "application/json")
@@ -164,7 +234,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if profile {
 		id, err := c.profileID(ctx)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if id != "" {
 			req.Header.Set("X-Profile-Id", id)
@@ -176,17 +246,17 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cannot reach Silo at %s: %w", base, err)
+		return nil, 0, fmt.Errorf("cannot reach Silo at %s: %w", base, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &APIError{Status: resp.StatusCode, Method: method, Path: path, Detail: problemDetail(data)}
+		return nil, parseRetryAfter(resp.Header.Get("Retry-After")), &APIError{Status: resp.StatusCode, Method: method, Path: path, Detail: problemDetail(data)}
 	}
-	return data, nil
+	return data, 0, nil
 }
 
 func problemDetail(data []byte) string {
@@ -312,12 +382,23 @@ func (c *Client) ListSeries(ctx context.Context, libraryID string) ([]Series, er
 // ListSeasons lists the seasons of a series.
 func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, error) {
 	var out struct {
-		Items []Season `json:"items"`
+		Items []struct {
+			ContentID    string   `json:"content_id"`
+			SeasonNumber flexInt  `json:"season_number"`
+			Title        string   `json:"title"`
+			EpisodeCount flexInt  `json:"episode_count"`
+			IsSpecials   flexBool `json:"is_specials"`
+		} `json:"items"`
 	}
 	if err := c.getJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", nil, true, &out); err != nil {
 		return nil, err
 	}
-	return out.Items, nil
+	seasons := make([]Season, 0, len(out.Items))
+	for _, it := range out.Items {
+		seasons = append(seasons, Season{ContentID: it.ContentID, SeasonNumber: int(it.SeasonNumber), Title: it.Title,
+			EpisodeCount: int(it.EpisodeCount), IsSpecials: bool(it.IsSpecials)})
+	}
+	return seasons, nil
 }
 
 // ListEpisodes lists the episodes of one season. HasEpisodeStill is true only
@@ -327,12 +408,12 @@ func (c *Client) ListSeasons(ctx context.Context, seriesID string) ([]Season, er
 func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum int) ([]Episode, error) {
 	var out struct {
 		Items []struct {
-			ContentID     string `json:"content_id"`
-			SeasonNumber  int    `json:"season_number"`
-			EpisodeNumber int    `json:"episode_number"`
-			Title         string `json:"title"`
-			StillURL      string `json:"still_url"`
-			IsEpStill     *bool  `json:"still_is_episode_still"`
+			ContentID     string    `json:"content_id"`
+			SeasonNumber  flexInt   `json:"season_number"`
+			EpisodeNumber flexInt   `json:"episode_number"`
+			Title         string    `json:"title"`
+			StillURL      string    `json:"still_url"`
+			IsEpStill     *flexBool `json:"still_is_episode_still"`
 		} `json:"items"`
 	}
 	path := "/api/v2/catalog/series/" + url.PathEscape(seriesID) + "/seasons/" + strconv.Itoa(seasonNum) + "/episodes"
@@ -342,9 +423,9 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string, seasonNum in
 	eps := make([]Episode, 0, len(out.Items))
 	for _, it := range out.Items {
 		eps = append(eps, Episode{
-			ContentID: it.ContentID, SeriesID: seriesID, SeasonNumber: it.SeasonNumber, EpisodeNumber: it.EpisodeNumber,
+			ContentID: it.ContentID, SeriesID: seriesID, SeasonNumber: int(it.SeasonNumber), EpisodeNumber: int(it.EpisodeNumber),
 			Title: it.Title, StillURL: it.StillURL,
-			HasEpisodeStill: it.StillURL != "" && (it.IsEpStill == nil || *it.IsEpStill),
+			HasEpisodeStill: it.StillURL != "" && (it.IsEpStill == nil || bool(*it.IsEpStill)),
 		})
 	}
 	return eps, nil
@@ -402,7 +483,8 @@ func (c *Client) ListAllEpisodes(ctx context.Context, filter []string, progress 
 						if errors.As(err, &ae) && (ae.Status == 401 || ae.Status == 403) && fatal == nil {
 							fatal = err
 						}
-						errs = append(errs, fmt.Errorf("series %q: %w", jobs[i].s.Title, err))
+						slog.Warn("could not read series", "series_id", jobs[i].s.ContentID, "series_title", jobs[i].s.Title, "err", err)
+						errs = append(errs, fmt.Errorf("%s: %w", jobs[i].s.Title, err))
 					}
 				}
 				results[i] = eps

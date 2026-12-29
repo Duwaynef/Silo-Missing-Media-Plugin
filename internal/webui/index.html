@@ -13,7 +13,7 @@ html[data-theme=cinema-light]{--bg:#f4f4f6;--panel:#fff;--panel2:#ececf1;--line:
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 header{padding:20px 20px 16px;border-bottom:1px solid var(--line)}
 #back-link{display:inline-block;margin:0 0 8px;line-height:1.4;color:var(--muted);text-decoration:none;font-size:13px}#back-link:hover{color:var(--accent)}
-header h1{margin:0;font-size:18px}header p{margin:2px 0 0;color:var(--muted)}
+header h1{margin:0;font-size:18px}header p{margin:2px 0 0;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
 main{display:grid;grid-template-columns:minmax(280px,380px) 1fr;gap:16px;padding:16px 20px;align-items:start}
 @media(max-width:800px){main{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
@@ -25,6 +25,7 @@ button:hover:not(:disabled){border-color:var(--accent)}button:disabled{opacity:.
 button.primary{background:var(--accent);color:#111;border-color:var(--accent);font-weight:600}
 label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
 #count{color:var(--muted);margin:0 0 8px}
+#skipped{margin:0 0 8px;color:var(--muted);font-size:12px}#skipped summary{cursor:pointer}#skipped ul{margin:4px 0 0;padding-left:18px;word-break:break-word}
 #list{list-style:none;margin:0;padding:0;max-height:70vh;overflow:auto}
 #list li{padding:8px;border-radius:6px;cursor:pointer;display:flex;gap:8px;align-items:center;justify-content:space-between}
 #list li:hover{background:var(--panel2)}#list li.sel{background:var(--panel2);outline:1px solid var(--accent)}
@@ -58,6 +59,7 @@ label.chk{display:flex;gap:6px;align-items:center;color:var(--muted)}
   </div>
   <div class="row"><label class="chk"><input id="missing" type="checkbox" checked> Missing stills only</label></div>
   <p id="count" aria-live="polite"></p>
+  <details id="skipped" hidden></details>
   <ul id="list"></ul>
 </section>
 <section class="panel">
@@ -99,7 +101,7 @@ function setStatus(msg, cls) { const s = $("status"); s.textContent = msg || "";
 async function loadList(force) {
   const my = ++listToken;
   clearTimeout(pollTimer);
-  $("count").textContent = "Loading…";
+  $("count").textContent = "Loading…"; $("skipped").hidden = true;
   const params = new URLSearchParams({q: $("q").value.trim(), missing_only: $("missing").checked ? "true" : "false"});
   if (force) params.set("refresh", "1");
   try {
@@ -118,12 +120,23 @@ async function loadList(force) {
       return;
     }
     $("count").textContent = d.total + " episode" + (d.total === 1 ? "" : "s") + " shown · " + d.missing + " missing a still" + (d.warnings ? " · " + d.warnings + " series could not be read" : "");
+    renderSkipped(d);
     renderList();
   } catch (e) {
     if (my !== listToken) return;
     episodes = []; renderList();
     $("count").innerHTML = ""; const s = document.createElement("span"); s.className = "err"; s.textContent = e.message; $("count").append(s);
   }
+}
+function renderSkipped(d) {
+  const el = $("skipped"); el.replaceChildren();
+  const errs = d.skipped_errors || [];
+  el.hidden = !(d.warnings && errs.length);
+  if (el.hidden) return;
+  const sm = document.createElement("summary"); sm.textContent = "Why? (" + errs.length + " of " + d.warnings + " shown)"; el.append(sm);
+  const ul = document.createElement("ul");
+  for (const e of errs) { const li = document.createElement("li"); li.textContent = e; ul.append(li); }
+  el.append(ul);
 }
 function renderList() {
   const ul = $("list"); ul.replaceChildren();

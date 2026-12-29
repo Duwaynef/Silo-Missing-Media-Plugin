@@ -94,6 +94,7 @@ type episodeLoad struct {
 	eps         []silo.Episode
 	byID        map[string]*silo.Episode
 	warnings    int
+	skippedErrs []string
 	err         error
 }
 
@@ -163,6 +164,12 @@ func (h *Handler) ensureLoad(cfg thumb.Config, refresh bool) *episodeLoad {
 			return
 		}
 		l.warnings = len(errs)
+		for i, e := range errs {
+			if i >= 8 {
+				break
+			}
+			l.skippedErrs = append(l.skippedErrs, e.Error())
+		}
 		l.eps = crawl.Episodes
 		sort.SliceStable(l.eps, func(a, b int) bool {
 			x, y := l.eps[a], l.eps[b]
@@ -331,14 +338,15 @@ type apiEpisode struct {
 }
 
 type episodesResponse struct {
-	Episodes   []apiEpisode `json:"episodes"`
-	Total      int          `json:"total"`
-	Missing    int          `json:"missing"`
-	Configured bool         `json:"configured"`
-	Loading    bool         `json:"loading,omitempty"`
-	Progress   string       `json:"progress,omitempty"`
-	Warnings   int          `json:"warnings,omitempty"`
-	Message    string       `json:"message,omitempty"`
+	Episodes      []apiEpisode `json:"episodes"`
+	Total         int          `json:"total"`
+	Missing       int          `json:"missing"`
+	Configured    bool         `json:"configured"`
+	Loading       bool         `json:"loading,omitempty"`
+	Progress      string       `json:"progress,omitempty"`
+	Warnings      int          `json:"warnings,omitempty"`
+	SkippedErrors []string     `json:"skipped_errors,omitempty"`
+	Message       string       `json:"message,omitempty"`
 }
 
 func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
@@ -394,7 +402,7 @@ func (h *Handler) episodes(ctx context.Context, req *pluginv1.HandleHTTPRequest)
 			EpisodeNumber: ep.EpisodeNumber, Title: ep.Title, HasStill: ep.HasEpisodeStill, StillURL: ep.StillURL,
 			ClipQuery: thumb.ClipQuery(ep.SeriesTitle, ep.Title)})
 	}
-	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings})
+	return jsonResp(http.StatusOK, episodesResponse{Episodes: out, Total: len(out), Missing: missing, Configured: true, Warnings: l.warnings, SkippedErrors: l.skippedErrs})
 }
 
 // validContentID rejects ids that could not be a Silo content id.

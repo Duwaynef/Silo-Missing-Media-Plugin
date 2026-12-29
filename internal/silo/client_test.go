@@ -234,3 +234,29 @@ func TestAuthErrors(t *testing.T) {
 		t.Error("cancelled ctx must fail")
 	}
 }
+
+func TestRetryOn503AndLooseTypes(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/profiles") {
+			w.Write([]byte(`{"items":[{"id":"p","is_primary":true}]}`))
+			return
+		}
+		calls++
+		if calls < 3 {
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, `{"title":"busy"}`, 503)
+			return
+		}
+		w.Write([]byte(`{"items":[{"content_id":"e1","season_number":"3","episode_number":null,"still_url":"/x","still_is_episode_still":false}]}`))
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "k")
+	eps, err := c.ListEpisodes(context.Background(), "s", 3)
+	if err != nil || calls != 3 {
+		t.Fatalf("err=%v calls=%d", err, calls)
+	}
+	if len(eps) != 1 || eps[0].SeasonNumber != 3 || eps[0].EpisodeNumber != 0 || eps[0].HasEpisodeStill {
+		t.Errorf("%+v", eps)
+	}
+}
